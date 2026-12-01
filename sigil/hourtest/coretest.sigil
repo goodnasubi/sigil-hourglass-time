@@ -654,9 +654,12 @@ fn supply_group() -> Int
     if at(&r, 4) == 1 {
       c = apply(&c, &Event.Lost, at(&r, 0) + 1);
     }
+    if at(&r, 7) >= 0 {
+      c = tick(&c, at(&r, 7));
+    }
     match supply(&c, at(&r, 5), at(&r, 6)) {
       Supply.Available(iv) => {
-        if at(&r, 7) != 0 || iv.lower_ns != at(&r, 8) || iv.upper_ns != at(&r, 9) {
+        if at(&r, 8) != 0 || iv.lower_ns != at(&r, 9) || iv.upper_ns != at(&r, 10) {
           return i + 1;
         }
         // 区間は推定 UTC を中心にして、誤差上限は 500 ms 以下。Unix 秒へは外向きに丸める。
@@ -668,7 +671,7 @@ fn supply_group() -> Int
         }
       }
       Supply.NotAvailable(u) => {
-        if unavailable_code(&u) != at(&r, 7) {
+        if unavailable_code(&u) != at(&r, 8) {
           return i + 1;
         }
       }

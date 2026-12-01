@@ -36,6 +36,8 @@ pub struct Clock {
   anchor_utc_ns: Int,
   bound_ns: Int,
   osc_ppb: Option<Int>,
+  // 直前に観測した単調時計の値。これより小さい値が来たら、単調時計の後退（不連続）として即時に未同期にする。
+  last_mono_ns: Int,
 }
 
 pub fn new_clock() -> Clock
@@ -44,7 +46,7 @@ pub fn new_clock() -> Clock
   ensures none
   effects none
 {
-  return Clock { state: SyncState.Unsynced, anchor_mono_ns: 0, anchor_utc_ns: 0, bound_ns: 0, osc_ppb: None };
+  return Clock { state: SyncState.Unsynced, anchor_mono_ns: 0, anchor_utc_ns: 0, bound_ns: 0, osc_ppb: None, last_mono_ns: 0 };
 }
 
 pub enum Event {
@@ -96,9 +98,11 @@ pub fn current_bound(c: &Clock, mono_now: Int) -> Option<Int>
   return aged_bound(c.bound_ns, elapsed, ppb).ok();
 }
 
-// 時間が進んだときの遷移: 単調時計の後退は即時に未同期。ホールドオーバーは、15 分を超えるか、増えた誤差上限が 500 ms を超えたら未同期。
+// 時間が進んだときの遷移: 単調時計の後退（直前に観測した値より小さい、または起点より前）は即時に未同期。ホールドオーバーは、15 分を超えるか、
+// 増えた誤差上限が 500 ms を超えたら未同期。戻り値の時計は、観測した単調時計の値を覚える。呼び出し側は、時刻を読むたびに、この戻り値で時計を更新する
+// （更新しないと、起点より後ろにとどまる後退を検出できない）。
 pub fn tick(c: &Clock, mono_now: Int) -> Clock
-  intent "時間の経過による遷移（ホールドオーバーの終了、単調時計の後退）"
+  intent "時間の経過による遷移（ホールドオーバーの終了、単調時計の後退）。観測した単調時計の値を覚える"
   requires none
   ensures none
   effects none
@@ -110,7 +114,7 @@ pub fn tick(c: &Clock, mono_now: Int) -> Clock
     _ => {}
   }
   let elapsed = mono_now - c.anchor_mono_ns;
-  if elapsed < 0 {
+  if elapsed < 0 || mono_now < c.last_mono_ns {
     return new_clock();
   }
   match c.state {
@@ -131,7 +135,7 @@ pub fn tick(c: &Clock, mono_now: Int) -> Clock
     }
     _ => {}
   }
-  return c.clone();
+  return Clock { state: c.state.clone(), anchor_mono_ns: c.anchor_mono_ns, anchor_utc_ns: c.anchor_utc_ns, bound_ns: c.bound_ns, osc_ppb: c.osc_ppb.clone(), last_mono_ns: mono_now };
 }
 
 // 事象による遷移。mono_now は事象の時点の単調時計の値。
@@ -161,7 +165,7 @@ fn measured(c: &Clock, utc: Int, bound: Int, osc: &Option<Int>, mono_now: Int) -
     return new_clock();
   }
   // 起点より前の単調時計は不連続（tick が先に未同期にしている）。ここでは新しい起点にする。
-  return Clock { state: SyncState.Synced, anchor_mono_ns: mono_now, anchor_utc_ns: utc, bound_ns: bound, osc_ppb: osc.clone() };
+  return Clock { state: SyncState.Synced, anchor_mono_ns: mono_now, anchor_utc_ns: utc, bound_ns: bound, osc_ppb: osc.clone(), last_mono_ns: mono_now };
 }
 
 fn lost(c: &Clock) -> Clock
@@ -186,5 +190,5 @@ fn lost_synced(c: &Clock) -> Clock
   if c.osc_ppb.is_none() {
     return new_clock();
   }
-  return Clock { state: SyncState.Holdover, anchor_mono_ns: c.anchor_mono_ns, anchor_utc_ns: c.anchor_utc_ns, bound_ns: c.bound_ns, osc_ppb: c.osc_ppb.clone() };
+  return Clock { state: SyncState.Holdover, anchor_mono_ns: c.anchor_mono_ns, anchor_utc_ns: c.anchor_utc_ns, bound_ns: c.bound_ns, osc_ppb: c.osc_ppb.clone(), last_mono_ns: c.last_mono_ns };
 }

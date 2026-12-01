@@ -378,7 +378,7 @@ class Clk:
         self.reset()
 
     def reset(self):
-        self.st, self.am, self.au, self.b, self.osc = 0, 0, 0, 0, None
+        self.st, self.am, self.au, self.b, self.osc, self.last = 0, 0, 0, 0, None, 0
 
     def bound(self, mono):
         el = mono - self.am
@@ -392,7 +392,7 @@ class Clk:
         if self.st == 0:
             return
         el = mono - self.am
-        if el < 0:
+        if el < 0 or mono < self.last:
             self.reset()
             return
         if self.st == 2:
@@ -402,6 +402,8 @@ class Clk:
             b = self.bound(mono)
             if b is None or b > MAXERR:
                 self.reset()
+                return
+        self.last = mono
 
     def event(self, kind, mono, utc, bound, osc):
         self.tick(mono)
@@ -409,7 +411,7 @@ class Clk:
             if utc < 0 or utc > MAXNS or bound < 0 or bound > 10 ** 15 or mono < 0:
                 self.reset()
             else:
-                self.st, self.am, self.au, self.b, self.osc = 1, mono, utc, bound, (None if osc < 0 else osc)
+                self.st, self.am, self.au, self.b, self.osc, self.last = 1, mono, utc, bound, (None if osc < 0 else osc), mono
         elif kind == 1:
             if self.st == 1:
                 if self.osc is None:
@@ -464,6 +466,10 @@ def rows_state():
       (0, 15 * NS, U, 20_000_000, 50_000))                                                                               # ホールドオーバーからの回復・途絶えの重複
     S((0, 10 * NS, MAXNS + 1, 0, 1), (0, 11 * NS, U, 10 ** 15 + 1, 1), (0, 12 * NS, U, 10 ** 15, 1), (0, 13 * NS, MAXNS, 0, 1), (0, 14 * NS, -1, 0, 1))  # 範囲外の測定
     S((0, 10 * NS, U, 10_000_000, 50_000), (0, 9 * NS, U, 10_000_000, 50_000))                                           # 単調時計が戻ったあとの測定
+    S((0, 100 * NS, U, 10_000_000, 50_000), (5, 200 * NS, 0, 0, -1), (5, 150 * NS, 0, 0, -1))                          # 起点より後ろにとどまる後退（同期）
+    S((0, 100 * NS, U, 10_000_000, 50_000), (1, 101 * NS, 0, 0, -1), (5, 200 * NS, 0, 0, -1), (5, 150 * NS, 0, 0, -1))  # 同（ホールドオーバー）
+    S((0, 100 * NS, U, 10_000_000, 50_000), (5, 100 * NS, 0, 0, -1), (5, 100 * NS, 0, 0, -1), (5, 100 * NS + 1, 0, 0, -1), (5, 100 * NS, 0, 0, -1))  # 同じ値は後退ではない・1 ナノ秒の後退は後退
+    S((0, 100 * NS, U, 10_000_000, 50_000), (5, 300 * NS, 0, 0, -1), (0, 200 * NS, U, 10_000_000, 50_000))              # 後退のあとの測定は、新しい起点
     for i, steps in enumerate(scen):
         c = Clk()
         for kind, mono, utc, bound, osc in steps:
@@ -476,16 +482,18 @@ def rows_state():
 
 
 def rows_supply():
-    rows = []   # [mono0, utc, bound, osc, lost, now, rerr, code, lower, upper]
+    rows = []   # [mono0, utc, bound, osc, lost, now, rerr, mid, code, lower, upper]
     U = 1_795_000_000 * NS
 
-    def add(mono0, utc, bound, osc, lost, now, rerr=0):
+    def add(mono0, utc, bound, osc, lost, now, rerr=0, mid=-1):
         c = Clk()
         c.event(0, mono0, utc, bound, osc)
         if lost:
             c.event(1, mono0 + 1, 0, 0, -1)
+        if mid >= 0:
+            c.event(5, mid, 0, 0, -1)
         code, lo, up = c.supply(now, rerr)
-        rows.append([mono0, utc, bound, osc, 1 if lost else 0, now, rerr, code, lo, up])
+        rows.append([mono0, utc, bound, osc, 1 if lost else 0, now, rerr, mid, code, lo, up])
 
     add(1000 * NS, U, 100_000_000, 50_000, False, 1000 * NS)
     add(1000 * NS, U, 100_000_000, 50_000, False, 1002 * NS)
@@ -500,6 +508,10 @@ def rows_supply():
     add(1000 * NS, U, 0, 1_000_000, True, 1000 * NS + 500 * NS)
     add(1000 * NS, U, 0, 1_000_000, True, 1000 * NS + 500 * NS + 1)
     add(1000 * NS, U, 100_000_000, 50_000, False, 999 * NS)                # 単調時計の後退
+    add(1000 * NS, U, 100_000_000, 50_000, False, 1100 * NS, mid=1200 * NS)  # 起点より後ろにとどまる後退（供給の直前に、より大きい値を観測している）
+    add(1000 * NS, U, 100_000_000, 50_000, True, 1100 * NS, mid=1200 * NS)
+    add(1000 * NS, U, 100_000_000, 50_000, False, 1100 * NS, mid=1050 * NS)  # 後退していない
+    add(1000 * NS, U, 100_000_000, 50_000, False, 1100 * NS, mid=1100 * NS)  # 同じ値
     add(1000 * NS, U, 100_000_000, 50_000, False, 1000 * NS, rerr=-1)
     add(1000 * NS, U, 100_000_000, 50_000, False, 1000 * NS, rerr=NS)
     add(1000 * NS, U, 100_000_000, 50_000, False, 1000 * NS, rerr=NS + 1)

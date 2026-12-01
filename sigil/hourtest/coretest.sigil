@@ -1,0 +1,748 @@
+// 第 1 段（純粋な核）の試験（ADR 0074 決定 6 の段 1）。独立した固定ベクタ（vectors.sigil。Python で別に計算したもの）の表を、Sigil の実装に当てる。
+// `run` は 0 か、最初に落ちた「グループ × 10000 + 行の番号（1 から）」を返す。グループ: 1 パケット・2 パケットの補助・3 時刻の変換・4 標本・
+// 5 品質の変換・6 うるう秒・7 同期状態・8 供給・9 区間と期限。
+
+module hourtest.coretest
+  targets server
+  trust none
+
+use hourglass.leap.LeapMerge;
+use hourglass.leap.is_leap_day;
+use hourglass.leap.last_minute_length;
+use hourglass.leap.leap_notice_valid;
+use hourglass.leap.merge_leap;
+use hourglass.ntptime.is_zero;
+use hourglass.ntptime.ntp_to_unix_ns;
+use hourglass.ntptime.time_error_code;
+use hourglass.ntptime.unix_ns_to_ntp;
+use hourglass.packet.ExtField;
+use hourglass.packet.NtpTime;
+use hourglass.packet.Packet;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.kod_code;
+use hourglass.packet.matches_request;
+use hourglass.packet.new_ext_field;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.packet.packet_error_code;
+use hourglass.packet.with_fields;
+use hourglass.sample.aged_bound;
+use hourglass.sample.corrected_utc;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.sample.precision_to_ns;
+use hourglass.sample.sample_error_code;
+use hourglass.sample.short_to_ns;
+use hourglass.state.Clock;
+use hourglass.state.Event;
+use hourglass.state.apply;
+use hourglass.state.current_bound;
+use hourglass.state.new_clock;
+use hourglass.state.sync_state_code;
+use hourglass.state.tick;
+use hourglass.supply.Supply;
+use hourglass.supply.cert_valid;
+use hourglass.supply.lower_secs;
+use hourglass.supply.new_interval;
+use hourglass.supply.supply;
+use hourglass.supply.token_valid;
+use hourglass.supply.unavailable_code;
+use hourglass.supply.upper_secs;
+use hourtest.support.at;
+use hourtest.support.hex;
+use hourtest.support.ints;
+use hourtest.vectors.age_rows;
+use hourtest.vectors.interval_rows;
+use hourtest.vectors.leap_day_rows;
+use hourtest.vectors.leap_merge_rows;
+use hourtest.vectors.leap_minute_rows;
+use hourtest.vectors.leap_notice_rows;
+use hourtest.vectors.packet_expect;
+use hourtest.vectors.packet_hex;
+use hourtest.vectors.precision_rows;
+use hourtest.vectors.sample_rows;
+use hourtest.vectors.short_rows;
+use hourtest.vectors.state_rows;
+use hourtest.vectors.supply_rows;
+use hourtest.vectors.time_rows;
+use hourtest.vectors.unix_rows;
+
+fn row(rows: &List<String>, i: Int) -> List<Int>
+  intent "表の i 行目を整数の行にする"
+  requires 0 <= i
+  ensures none
+  effects none
+{
+  return match rows.get(i) {
+    Some(s) => ints(&s),
+    None => List.new(),
+  };
+}
+
+fn flag(b: Bool) -> Int
+  intent "真偽を 1・0 にする"
+  requires none
+  ensures none
+  effects none
+{
+  if b {
+    return 1;
+  }
+  return 0;
+}
+
+// ---- 1. パケット ----
+
+fn packet_group() -> Int
+  intent "NTP パケットの固定ベクタ（復号・符号化の往復・異常）を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let hexes = packet_hex();
+  let expects = packet_expect();
+  if hexes.len() != expects.len() || hexes.len() < 40 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < hexes.len() {
+    let h = hexes.get(i).map(|s| s.clone()).unwrap_or("");
+    let e = row(&expects, i);
+    let mut bytes = Bytes.new();
+    let mut readable = false;
+    match hex(&h) {
+      Some(b) => {
+        bytes = b;
+        readable = true;
+      }
+      None => {}
+    }
+    if !readable {
+      return i + 1;
+    }
+    match decode_packet(&bytes) {
+      Ok(p) => {
+        if at(&e, 0) != 0 {
+          return i + 1;
+        }
+        if p.li != at(&e, 1) || p.vn != at(&e, 2) || p.mode != at(&e, 3) || p.stratum != at(&e, 4) || p.poll != at(&e, 5) || p.precision != at(&e, 6) {
+          return i + 1;
+        }
+        if p.root_delay != at(&e, 7) || p.root_dispersion != at(&e, 8) || p.xmit_ts.secs != at(&e, 9) || p.xmit_ts.frac != at(&e, 10) || p.fields.len() != at(&e, 11) {
+          return i + 1;
+        }
+        let maclen = match p.mac.clone() {
+          Some(m) => m.byte_len(),
+          None => 0 - 1,
+        };
+        if maclen != at(&e, 12) {
+          return i + 1;
+        }
+        // 往復: 復号できたパケットは、同じバイト列に符号化し直せる。
+        match encode_packet(&p) {
+          Ok(again) => {
+            if again != bytes {
+              return i + 1;
+            }
+          }
+          Err(err) => {
+            return i + 1;
+          }
+        }
+      }
+      Err(err) => {
+        if packet_error_code(&err) != at(&e, 0) {
+          return i + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn zero_ts() -> NtpTime
+  intent "0 のタイムスタンプ"
+  requires none
+  ensures none
+  effects none
+{
+  return new_ntp_time(0, 0);
+}
+
+fn response(mode: Int, stratum: Int, ref_id: &String, orig: NtpTime) -> Packet
+  intent "試験用のパケットを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return new_packet(0, mode, stratum, 6, 0 - 20, 0, 0, ref_id.as_bytes(), zero_ts(), orig, zero_ts(), new_ntp_time(7, 7));
+}
+
+fn enc_code(p: &Packet) -> Int
+  intent "符号化の失敗の番号（成功は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match encode_packet(&p) {
+    Ok(b) => 0,
+    Err(e) => packet_error_code(&e),
+  };
+}
+
+// ---- 2. 応答の対応付け・KoD・符号化の失敗 ----
+
+fn aux_group() -> Int
+  intent "要求との対応付け・KoD の判定・符号化の失敗を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let t1 = new_ntp_time(3900000000, 12345);
+  if !matches_request(&response(4, 2, &"ABCD", new_ntp_time(3900000000, 12345)), &t1) {
+    return 1;
+  }
+  if matches_request(&response(4, 2, &"ABCD", new_ntp_time(3900000000, 12346)), &t1) {
+    return 2;
+  }
+  if matches_request(&response(4, 2, &"ABCD", new_ntp_time(3900000001, 12345)), &t1) {
+    return 3;
+  }
+  if matches_request(&response(4, 2, &"ABCD", zero_ts()), &zero_ts()) {
+    return 4;
+  }
+  if matches_request(&response(3, 2, &"ABCD", new_ntp_time(3900000000, 12345)), &t1) {
+    return 5;
+  }
+  // KoD は mode 4 かつ stratum 0 で、参照 ID が 4 文字の印字可能な ASCII のとき。
+  if kod_code(&response(4, 0, &"RATE", zero_ts())) != Some("RATE") || kod_code(&response(4, 0, &"DENY", zero_ts())) != Some("DENY") || kod_code(&response(4, 0, &"NTSN", zero_ts())) != Some("NTSN") {
+    return 6;
+  }
+  if kod_code(&response(4, 1, &"RATE", zero_ts())).is_some() || kod_code(&response(3, 0, &"RATE", zero_ts())).is_some() {
+    return 7;
+  }
+  let mut ctl = Bytes.new();
+  ctl.push(82);
+  ctl.push(65);
+  ctl.push(84);
+  ctl.push(0);
+  if kod_code(&new_packet(0, 4, 0, 6, 0 - 20, 0, 0, ctl, zero_ts(), zero_ts(), zero_ts(), zero_ts())).is_some() {
+    return 8;
+  }
+  // 符号化は、復号できないパケットを作らない。
+  let ok = response(4, 2, &"ABCD", zero_ts());
+  if enc_code(&ok) != 0 {
+    return 9;
+  }
+  if enc_code(&new_packet(0, 4, 2, 200, 0, 0, 0, "ABCD".as_bytes(), zero_ts(), zero_ts(), zero_ts(), zero_ts())) != 9 {
+    return 10;
+  }
+  if enc_code(&new_packet(0, 4, 2, 6, 0 - 129, 0, 0, "ABCD".as_bytes(), zero_ts(), zero_ts(), zero_ts(), zero_ts())) != 9 {
+    return 11;
+  }
+  if enc_code(&new_packet(4, 4, 2, 6, 0, 0, 0, "ABCD".as_bytes(), zero_ts(), zero_ts(), zero_ts(), zero_ts())) != 9 {
+    return 12;
+  }
+  if enc_code(&response(4, 2, &"ABC", zero_ts())) != 9 {
+    return 13;
+  }
+  if enc_code(&new_packet(0, 4, 2, 6, 0, 4294967296, 0, "ABCD".as_bytes(), zero_ts(), zero_ts(), zero_ts(), zero_ts())) != 9 {
+    return 14;
+  }
+  if enc_code(&response(5, 2, &"ABCD", zero_ts())) != 5 {
+    return 15;
+  }
+  if enc_code(&response(4, 17, &"ABCD", zero_ts())) != 6 {
+    return 16;
+  }
+  if enc_code(&with_fields(ok.clone(), single_field(8), None)) != 7 {
+    return 17;
+  }
+  if enc_code(&with_fields(ok.clone(), single_field(12), None)) != 0 {
+    return 18;
+  }
+  if enc_code(&with_fields(ok.clone(), single_field(1188), None)) != 2 {
+    return 19;
+  }
+  if enc_code(&with_fields(ok.clone(), List.new(), Some(Bytes.new()))) != 8 {
+    return 20;
+  }
+  if enc_code(&with_fields(ok.clone(), List.new(), Some(zeros(21)))) != 8 {
+    return 21;
+  }
+  if enc_code(&with_fields(ok.clone(), List.new(), Some(zeros(20)))) != 0 || enc_code(&with_fields(ok.clone(), List.new(), Some(zeros(24)))) != 0 {
+    return 22;
+  }
+  if is_zero(&new_ntp_time(0, 1)) || !is_zero(&zero_ts()) || is_zero(&new_ntp_time(1, 0)) {
+    return 23;
+  }
+  return 0;
+}
+
+fn zeros(n: Int) -> Bytes
+  intent "n バイトの 0"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn single_field(body_len: Int) -> List<ExtField>
+  intent "本体が body_len バイトの拡張フィールド 1 つのリスト"
+  requires 0 <= body_len
+  ensures none
+  effects none
+{
+  let mut l = List.new();
+  l.push(new_ext_field(260, zeros(body_len)));
+  return l;
+}
+
+// ---- 3. 時刻の変換 ----
+
+fn time_group() -> Int
+  intent "NTP タイムスタンプと Unix ナノ秒の変換（2036 年の折り返し・era・範囲外・往復）を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let rows = time_rows();
+  if rows.len() < 100 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < rows.len() {
+    let r = row(&rows, i);
+    match ntp_to_unix_ns(&new_ntp_time(at(&r, 0), at(&r, 1)), at(&r, 2)) {
+      Ok(ns) => {
+        if at(&r, 3) != 0 || ns != at(&r, 4) {
+          return i + 1;
+        }
+      }
+      Err(e) => {
+        if time_error_code(&e) != at(&r, 3) {
+          return i + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  let urows = unix_rows();
+  if urows.len() < 100 {
+    return 2;
+  }
+  let mut j = 0;
+  while j < urows.len() {
+    let r = row(&urows, j);
+    match unix_ns_to_ntp(at(&r, 0)) {
+      Ok(t) => {
+        if at(&r, 1) != 0 || t.secs != at(&r, 2) || t.frac != at(&r, 3) {
+          return 1000 + j + 1;
+        }
+      }
+      Err(e) => {
+        if time_error_code(&e) != at(&r, 1) {
+          return 1000 + j + 1;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  // 往復: ナノ秒 → NTP → ナノ秒 で、元の値に戻る（小数部の刻みは 0.23 ナノ秒でナノ秒より細かい）。pivot はそのナノ秒の近く（同じ年）。
+  let mut x = 12345;
+  let mut k = 0;
+  while k < 400 {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    let ns = (x * 1900000000 + k * 7919) % 4102444800000000000;
+    match unix_ns_to_ntp(ns) {
+      Ok(t) => {
+        match ntp_to_unix_ns(&t, ns / 1000000000) {
+          Ok(back) => {
+            if back != ns {
+              return 2000 + k + 1;
+            }
+          }
+          Err(e) => {
+            return 2000 + k + 1;
+          }
+        }
+      }
+      Err(e) => {
+        return 2000 + k + 1;
+      }
+    }
+    k = k + 1;
+  }
+  return 0;
+}
+
+// ---- 4. 標本 ----
+
+fn sample_group() -> Int
+  intent "標本のオフセット・往復遅延・誤差上限（符号・切り捨て・境界・範囲外・算術上限）を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let rows = sample_rows();
+  if rows.len() < 100 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < rows.len() {
+    let r = row(&rows, i);
+    let s = new_sample(at(&r, 0), at(&r, 1), at(&r, 2), at(&r, 3), at(&r, 4), at(&r, 5), at(&r, 6));
+    match measure(&s, at(&r, 7)) {
+      Ok(m) => {
+        if at(&r, 8) != 0 || m.offset_ns != at(&r, 9) || m.delay_ns != at(&r, 10) || m.error_bound_ns != at(&r, 11) {
+          return i + 1;
+        }
+      }
+      Err(e) => {
+        if sample_error_code(&e) != at(&r, 8) {
+          return i + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- 5. 品質の値の変換・誤差上限の増加 ----
+
+fn quality_group() -> Int
+  intent "短い形式・精度の指数・誤差上限の増加・補正後の UTC を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let shorts = short_rows();
+  let mut i = 0;
+  while i < shorts.len() {
+    let r = row(&shorts, i);
+    match short_to_ns(at(&r, 0)) {
+      Ok(ns) => {
+        if at(&r, 1) != 0 || ns != at(&r, 2) {
+          return i + 1;
+        }
+      }
+      Err(e) => {
+        if sample_error_code(&e) != at(&r, 1) {
+          return i + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  let precs = precision_rows();
+  let mut j = 0;
+  while j < precs.len() {
+    let r = row(&precs, j);
+    match precision_to_ns(at(&r, 0)) {
+      Ok(ns) => {
+        if at(&r, 1) != 0 || ns != at(&r, 2) {
+          return 1000 + j + 1;
+        }
+      }
+      Err(e) => {
+        if sample_error_code(&e) != at(&r, 1) {
+          return 1000 + j + 1;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  let ages = age_rows();
+  let mut k = 0;
+  while k < ages.len() {
+    let r = row(&ages, k);
+    match aged_bound(at(&r, 0), at(&r, 1), at(&r, 2)) {
+      Ok(b) => {
+        if at(&r, 3) != 0 || b != at(&r, 4) {
+          return 2000 + k + 1;
+        }
+      }
+      Err(e) => {
+        if sample_error_code(&e) != at(&r, 3) {
+          return 2000 + k + 1;
+        }
+      }
+    }
+    k = k + 1;
+  }
+  // 基準に合わせた UTC = ローカル − オフセット（ローカルが先なら戻す）。
+  if corrected_utc(1000000000, 250000000) != Ok(750000000) || corrected_utc(1000000000, 0 - 250000000) != Ok(1250000000) {
+    return 3001;
+  }
+  if corrected_utc(100, 101).is_ok() || corrected_utc(4102444800000000000, 0 - 1).is_ok() || corrected_utc(0 - 1, 0).is_ok() {
+    return 3002;
+  }
+  return 0;
+}
+
+// ---- 6. うるう秒 ----
+
+fn merge_code(m: &LeapMerge) -> Int
+  intent "通知のまとめの番号（0〜2 は一致した LI、10 は矛盾、11 は時刻源なし）"
+  requires none
+  ensures none
+  effects none
+{
+  return match m {
+    LeapMerge.Agree(li) => li,
+    LeapMerge.Conflict => 10,
+    LeapMerge.NoSource => 11,
+  };
+}
+
+fn leap_group() -> Int
+  intent "うるう秒が入りうる日・通知の有効性・複数の時刻源のまとめ・最後の分の長さを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let days = leap_day_rows();
+  if days.len() < 100 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < days.len() {
+    let r = row(&days, i);
+    if flag(is_leap_day(at(&r, 0))) != at(&r, 1) {
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  let notices = leap_notice_rows();
+  let mut j = 0;
+  while j < notices.len() {
+    let r = row(&notices, j);
+    if flag(leap_notice_valid(at(&r, 0), at(&r, 1))) != at(&r, 2) {
+      return 1000 + j + 1;
+    }
+    j = j + 1;
+  }
+  let merges = leap_merge_rows();
+  let mut k = 0;
+  while k < merges.len() {
+    let r = row(&merges, k);
+    let mut lis = List.new();
+    let mut n = 2;
+    while n < r.len() {
+      lis.push(at(&r, n));
+      n = n + 1;
+    }
+    if merge_code(&merge_leap(&lis, at(&r, 0))) != at(&r, 1) {
+      return 2000 + k + 1;
+    }
+    k = k + 1;
+  }
+  let minutes = leap_minute_rows();
+  let mut m = 0;
+  while m < minutes.len() {
+    let r = row(&minutes, m);
+    if last_minute_length(at(&r, 0), at(&r, 1)) != at(&r, 2) {
+      return 3000 + m + 1;
+    }
+    m = m + 1;
+  }
+  return 0;
+}
+
+// ---- 7. 同期状態の遷移 ----
+
+fn event_of(kind: Int, utc: Int, bound: Int, osc: Int) -> Event
+  intent "表の種類から事象を作る（0 測定・1 途絶え・2 信頼の取り消し・3 不連続・4 再起動）"
+  requires none
+  ensures none
+  effects none
+{
+  if kind == 0 {
+    let mut o = None;
+    if osc >= 0 {
+      o = Some(osc);
+    }
+    return Event.Measured(utc, bound, o);
+  }
+  if kind == 1 {
+    return Event.Lost;
+  }
+  if kind == 2 {
+    return Event.TrustRevoked;
+  }
+  if kind == 3 {
+    return Event.Discontinuity;
+  }
+  return Event.Restarted;
+}
+
+fn bound_or_minus_one(c: &Clock, mono: Int) -> Int
+  intent "現在の誤差上限（不明なら -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match current_bound(&c, mono) {
+    Some(b) => b,
+    None => 0 - 1,
+  };
+}
+
+fn state_group() -> Int
+  intent "同期状態の遷移（未同期・同期・ホールドオーバー、15 分と 500 ms の境界、即時の未同期）を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let rows = state_rows();
+  if rows.len() < 40 {
+    return 1;
+  }
+  let mut c = new_clock();
+  let mut scenario = 0 - 1;
+  let mut i = 0;
+  while i < rows.len() {
+    let r = row(&rows, i);
+    if at(&r, 0) != scenario {
+      scenario = at(&r, 0);
+      c = new_clock();
+    }
+    let mono = at(&r, 2);
+    if at(&r, 1) == 5 {
+      c = tick(&c, mono);
+    } else {
+      c = apply(&c, &event_of(at(&r, 1), at(&r, 3), at(&r, 4), at(&r, 5)), mono);
+    }
+    if sync_state_code(&c.state) != at(&r, 6) || bound_or_minus_one(&c, mono) != at(&r, 7) {
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- 8. 供給の判定 ----
+
+fn supply_group() -> Int
+  intent "供給の判定（500 ms の境界・品質が不明・未同期・範囲外・読み取り誤差・外向きの丸め）を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let rows = supply_rows();
+  if rows.len() < 40 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < rows.len() {
+    let r = row(&rows, i);
+    let mut o = None;
+    if at(&r, 3) >= 0 {
+      o = Some(at(&r, 3));
+    }
+    let mut c = apply(&new_clock(), &Event.Measured(at(&r, 1), at(&r, 2), o), at(&r, 0));
+    if at(&r, 4) == 1 {
+      c = apply(&c, &Event.Lost, at(&r, 0) + 1);
+    }
+    match supply(&c, at(&r, 5), at(&r, 6)) {
+      Supply.Available(iv) => {
+        if at(&r, 7) != 0 || iv.lower_ns != at(&r, 8) || iv.upper_ns != at(&r, 9) {
+          return i + 1;
+        }
+        // 区間は推定 UTC を中心にして、誤差上限は 500 ms 以下。Unix 秒へは外向きに丸める。
+        if iv.bound_ns > 500000000 || lower_secs(&iv) != iv.lower_ns / 1000000000 || upper_secs(&iv) != (iv.upper_ns + 999999999) / 1000000000 {
+          return i + 1;
+        }
+        if iv.estimate_ns - iv.bound_ns != iv.lower_ns || iv.estimate_ns + iv.bound_ns != iv.upper_ns {
+          return i + 1;
+        }
+      }
+      Supply.NotAvailable(u) => {
+        if unavailable_code(&u) != at(&r, 7) {
+          return i + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- 9. 区間と期限の比較 ----
+
+fn interval_group() -> Int
+  intent "誤差を含む区間全体での、トークン（猶予 0 秒）と証明書（両端を含む）の期限の比較を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let rows = interval_rows();
+  if rows.len() < 10 {
+    return 1;
+  }
+  let mut i = 0;
+  while i < rows.len() {
+    let r = row(&rows, i);
+    let iv = new_interval(at(&r, 0), at(&r, 1));
+    if flag(token_valid(at(&r, 2), at(&r, 3), &iv)) != at(&r, 4) || flag(cert_valid(at(&r, 5), at(&r, 6), &iv)) != at(&r, 7) {
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 1 段の試験を順に実行する。0 なら全部通った"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = packet_group();
+  if g1 != 0 {
+    return 10000 + g1;
+  }
+  let g2 = aux_group();
+  if g2 != 0 {
+    return 20000 + g2;
+  }
+  let g3 = time_group();
+  if g3 != 0 {
+    return 30000 + g3;
+  }
+  let g4 = sample_group();
+  if g4 != 0 {
+    return 40000 + g4;
+  }
+  let g5 = quality_group();
+  if g5 != 0 {
+    return 50000 + g5;
+  }
+  let g6 = leap_group();
+  if g6 != 0 {
+    return 60000 + g6;
+  }
+  let g7 = state_group();
+  if g7 != 0 {
+    return 70000 + g7;
+  }
+  let g8 = supply_group();
+  if g8 != 0 {
+    return 80000 + g8;
+  }
+  let g9 = interval_group();
+  if g9 != 0 {
+    return 90000 + g9;
+  }
+  return 0;
+}

@@ -1,0 +1,371 @@
+// NTPv4 のパケットの境界検査と符号化・復号（ADR 0074 決定 2、第 1 段）。入出力を持たない純粋な核。
+// 入力は信頼しない。どの入力でも、長さの検査をしてから読み、失敗は PacketError で返す（異常停止しない）。
+// 受け付けるのは mode 3（クライアント）と mode 4（サーバー）の NTPv4（VN=4）だけ。48 バイト未満・1,232 バイト超は破棄する。
+// 48 バイトの後ろは、拡張フィールド（RFC 7822: 種別 2 バイト・長さ 2 バイト（ヘッダーを含む。4 の倍数で 16 以上）・本体）と、
+// 末尾の MAC（鍵 ID 4 バイトと 16 または 20 バイトのダイジェスト＝合計 20 または 24 バイト）を、長さだけで区切る。中身は検証しない（段 3 の範囲）。
+
+module hourglass.packet
+  targets server
+  trust none
+
+// 32.32 の固定小数点の NTP タイムスタンプ（1900-01-01 UTC からの秒。era は持たない）。
+pub struct NtpTime {
+  secs: Int,
+  frac: Int,
+}
+
+pub fn new_ntp_time(secs: Int, frac: Int) -> NtpTime
+  intent "NTP タイムスタンプを作る（秒・小数部とも 32 ビット）"
+  requires 0 <= secs && secs <= 4294967295 && 0 <= frac && frac <= 4294967295
+  ensures none
+  effects none
+{
+  return NtpTime { secs: secs, frac: frac };
+}
+
+// 拡張フィールド 1 つ。body はヘッダー（4 バイト）を除いた本体で、長さは 4 の倍数で 12 以上。
+pub struct ExtField {
+  ftype: Int,
+  body: Bytes,
+}
+
+pub fn new_ext_field(ftype: Int, body: Bytes) -> ExtField
+  intent "拡張フィールドを作る"
+  requires 0 <= ftype && ftype <= 65535
+  ensures none
+  effects none
+{
+  return ExtField { ftype: ftype, body: body };
+}
+
+pub struct Packet {
+  li: Int,
+  vn: Int,
+  mode: Int,
+  stratum: Int,
+  poll: Int,
+  precision: Int,
+  root_delay: Int,
+  root_dispersion: Int,
+  ref_id: Bytes,
+  ref_ts: NtpTime,
+  orig_ts: NtpTime,
+  recv_ts: NtpTime,
+  xmit_ts: NtpTime,
+  fields: List<ExtField>,
+  mac: Option<Bytes>,
+}
+
+pub fn new_packet(li: Int, mode: Int, stratum: Int, poll: Int, precision: Int, root_delay: Int, root_dispersion: Int, ref_id: Bytes, ref_ts: NtpTime, orig_ts: NtpTime, recv_ts: NtpTime, xmit_ts: NtpTime) -> Packet
+  intent "拡張フィールドと MAC のない NTPv4 のパケットを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Packet { li: li, vn: 4, mode: mode, stratum: stratum, poll: poll, precision: precision, root_delay: root_delay, root_dispersion: root_dispersion, ref_id: ref_id, ref_ts: ref_ts, orig_ts: orig_ts, recv_ts: recv_ts, xmit_ts: xmit_ts, fields: List.new(), mac: None };
+}
+
+pub fn with_fields(p: Packet, fields: List<ExtField>, mac: Option<Bytes>) -> Packet
+  intent "拡張フィールドと MAC をつけたパケットにする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = p;
+  out.fields = fields;
+  out.mac = mac;
+  return out;
+}
+
+pub enum PacketError {
+  // 48 バイト未満。
+  TooShort,
+  // 1,232 バイト超。
+  TooLong,
+  // 長さが 4 の倍数でない。
+  BadLength,
+  // VN が 4 でない。
+  UnsupportedVersion,
+  // mode が 3・4 以外（対称ピア・ブロードキャスト・管理用・予約を含む）。
+  UnsupportedMode,
+  // サーバーの stratum が 17 以上。
+  BadStratum,
+  // 拡張フィールドの長さが不正。
+  BadExtension,
+  // 末尾の MAC の長さが不正。
+  BadMac,
+  // 符号化する値が範囲外。
+  ValueOutOfRange,
+}
+
+pub fn packet_error_code(e: &PacketError) -> Int
+  intent "失敗の種類ごとに固有の番号を返す（試験で種類を照合するため）"
+  requires none
+  ensures 1 <= result && result <= 9
+  effects none
+{
+  return match e {
+    PacketError.TooShort => 1,
+    PacketError.TooLong => 2,
+    PacketError.BadLength => 3,
+    PacketError.UnsupportedVersion => 4,
+    PacketError.UnsupportedMode => 5,
+    PacketError.BadStratum => 6,
+    PacketError.BadExtension => 7,
+    PacketError.BadMac => 8,
+    PacketError.ValueOutOfRange => 9,
+  };
+}
+
+pub fn min_packet() -> Int
+  intent "パケットの最小の長さ（バイト）"
+  requires none
+  ensures result == 48
+  effects none
+{
+  return 48;
+}
+
+pub fn max_packet() -> Int
+  intent "受け付けるパケットの最大の長さ（バイト。断片化を避ける大きさ）"
+  requires none
+  ensures result == 1232
+  effects none
+{
+  return 1232;
+}
+
+fn u16_at(b: &Bytes, p: Int) -> Int
+  intent "2 バイトのビッグエンディアン（足りなければ 0）"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 256 + b.get(p + 1).unwrap_or(0);
+}
+
+fn u32_at(b: &Bytes, p: Int) -> Int
+  intent "4 バイトのビッグエンディアン（足りなければ 0）"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return u16_at(&b, p) * 65536 + u16_at(&b, p + 2);
+}
+
+fn s8_at(b: &Bytes, p: Int) -> Int
+  intent "符号つき 1 バイト（-128〜127）"
+  requires 0 <= p
+  ensures -128 <= result && result <= 127
+  effects none
+{
+  let v = b.get(p).unwrap_or(0);
+  if v >= 128 {
+    return v - 256;
+  }
+  return v;
+}
+
+fn ts_at(b: &Bytes, p: Int) -> NtpTime
+  intent "8 バイトの NTP タイムスタンプを読む"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return NtpTime { secs: u32_at(&b, p), frac: u32_at(&b, p + 4) };
+}
+
+fn slice_of(b: &Bytes, start: Int, end: Int) -> Result<Bytes, PacketError>
+  intent "範囲を切り出す（範囲外は BadExtension）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.slice(start, end).map_err(|e| PacketError.BadExtension);
+}
+
+// 48 バイトの後ろ（拡張フィールドと MAC）を読む。
+fn read_tail(b: &Bytes) -> Result<(List<ExtField>, Option<Bytes>), PacketError>
+  intent "拡張フィールドと末尾の MAC を、長さだけで区切って読む"
+  requires none
+  ensures none
+  effects none
+{
+  let n = b.byte_len();
+  let mut pos = 48;
+  let mut fields = List.new();
+  let mut mac = None;
+  let mut done = false;
+  while !done {
+    let rem = n - pos;
+    if rem == 0 {
+      done = true;
+    } else if rem == 20 || rem == 24 {
+      mac = Some(slice_of(&b, pos, n)?);
+      done = true;
+    } else if rem >= 16 {
+      let len = u16_at(&b, pos + 2);
+      if len < 16 || len % 4 != 0 || len > rem {
+        return Err(PacketError.BadExtension);
+      }
+      fields.push(ExtField { ftype: u16_at(&b, pos), body: slice_of(&b, pos + 4, pos + len)? });
+      pos = pos + len;
+    } else {
+      return Err(PacketError.BadExtension);
+    }
+  }
+  return Ok((fields, mac));
+}
+
+// パケットを復号する。長さ・VN・mode・stratum・拡張フィールドの区切りを検査する。値の意味（LI=3・KoD・時刻の整合）は呼び出し側で扱う。
+pub fn decode_packet(b: &Bytes) -> Result<Packet, PacketError>
+  intent "NTP のパケットを境界検査つきで復号する"
+  requires none
+  ensures none
+  effects none
+{
+  let n = b.byte_len();
+  if n < 48 {
+    return Err(PacketError.TooShort);
+  }
+  if n > 1232 {
+    return Err(PacketError.TooLong);
+  }
+  if n % 4 != 0 {
+    return Err(PacketError.BadLength);
+  }
+  let b0 = b.get(0).unwrap_or(0);
+  let li = b0 / 64;
+  let vn = b0 / 8 % 8;
+  let mode = b0 % 8;
+  if vn != 4 {
+    return Err(PacketError.UnsupportedVersion);
+  }
+  if mode != 3 && mode != 4 {
+    return Err(PacketError.UnsupportedMode);
+  }
+  let stratum = b.get(1).unwrap_or(0);
+  if mode == 4 && stratum > 16 {
+    return Err(PacketError.BadStratum);
+  }
+  let (fields, mac) = read_tail(&b)?;
+  return Ok(Packet { li: li, vn: vn, mode: mode, stratum: stratum, poll: s8_at(&b, 2), precision: s8_at(&b, 3), root_delay: u32_at(&b, 4), root_dispersion: u32_at(&b, 8), ref_id: slice_of(&b, 12, 16)?, ref_ts: ts_at(&b, 16), orig_ts: ts_at(&b, 24), recv_ts: ts_at(&b, 32), xmit_ts: ts_at(&b, 40), fields: fields, mac: mac });
+}
+
+fn put_ts(out: &mut Bytes, t: &NtpTime)
+  intent "NTP タイムスタンプを 8 バイトで書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(t.secs);
+  out.push_u32_be(t.frac);
+}
+
+fn in_range(v: Int, lo: Int, hi: Int) -> Bool
+  intent "範囲内か"
+  requires none
+  ensures none
+  effects none
+{
+  return v >= lo && v <= hi;
+}
+
+// パケットを符号化する（試験の固定ベクタと、段 2 の応答の組み立てに使う）。復号と同じ検査をし、復号できないパケットは作らない。
+pub fn encode_packet(p: &Packet) -> Result<Bytes, PacketError>
+  intent "NTP のパケットを符号化する。復号できないものは作らない"
+  requires none
+  ensures none
+  effects none
+{
+  if !in_range(p.li, 0, 3) || p.vn != 4 || !in_range(p.stratum, 0, 255) || !in_range(p.poll, -128, 127) || !in_range(p.precision, -128, 127) {
+    return Err(PacketError.ValueOutOfRange);
+  }
+  if p.mode != 3 && p.mode != 4 {
+    return Err(PacketError.UnsupportedMode);
+  }
+  if p.mode == 4 && p.stratum > 16 {
+    return Err(PacketError.BadStratum);
+  }
+  if !in_range(p.root_delay, 0, 4294967295) || !in_range(p.root_dispersion, 0, 4294967295) || p.ref_id.byte_len() != 4 {
+    return Err(PacketError.ValueOutOfRange);
+  }
+  let mut out = Bytes.new();
+  out.push(p.li * 64 + p.vn * 8 + p.mode);
+  out.push(p.stratum);
+  out.push((p.poll + 256) % 256);
+  out.push((p.precision + 256) % 256);
+  out.push_u32_be(p.root_delay);
+  out.push_u32_be(p.root_dispersion);
+  out.extend(&p.ref_id);
+  put_ts(&mut out, &p.ref_ts);
+  put_ts(&mut out, &p.orig_ts);
+  put_ts(&mut out, &p.recv_ts);
+  put_ts(&mut out, &p.xmit_ts);
+  let mut i = 0;
+  while i < p.fields.len() {
+    match p.fields.get(i) {
+      Some(f) => {
+        let len = f.body.byte_len() + 4;
+        if !in_range(f.ftype, 0, 65535) || len < 16 || len % 4 != 0 {
+          return Err(PacketError.BadExtension);
+        }
+        out.push_u16_be(f.ftype);
+        out.push_u16_be(len);
+        out.extend(&f.body);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  match p.mac {
+    Some(m) => {
+      if m.byte_len() != 20 && m.byte_len() != 24 {
+        return Err(PacketError.BadMac);
+      }
+      out.extend(&m);
+    }
+    None => {}
+  }
+  if out.byte_len() > 1232 {
+    return Err(PacketError.TooLong);
+  }
+  return Ok(out);
+}
+
+// サーバーの応答（mode 4）が、送った要求の送信時刻（T1）に対応しているか。orig が 0 や、T1 と違う応答は対応しない（なりすまし・古い応答・再送の排除）。
+pub fn matches_request(resp: &Packet, t1: &NtpTime) -> Bool
+  intent "応答が要求に対応するか（mode 4 で、起点時刻が要求の送信時刻と等しく 0 でない）"
+  requires none
+  ensures none
+  effects none
+{
+  if resp.mode != 4 {
+    return false;
+  }
+  if resp.orig_ts.secs == 0 && resp.orig_ts.frac == 0 {
+    return false;
+  }
+  return resp.orig_ts.secs == t1.secs && resp.orig_ts.frac == t1.frac;
+}
+
+// stratum 0 のサーバーの応答は KoD（RFC 5905 §7.4）。参照 ID の 4 文字の ASCII（`RATE`・`DENY`・`RSTR`・`NTSN` など）を返す。KoD でなければ None。
+pub fn kod_code(p: &Packet) -> Option<String>
+  intent "KoD（mode 4 かつ stratum 0）なら、4 文字の ASCII のコードを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if p.mode != 4 || p.stratum != 0 {
+    return None;
+  }
+  let mut i = 0;
+  while i < 4 {
+    let c = p.ref_id.get(i).unwrap_or(0);
+    if c < 33 || c > 126 {
+      return None;
+    }
+    i = i + 1;
+  }
+  return p.ref_id.to_string_utf8().ok();
+}

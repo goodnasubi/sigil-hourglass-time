@@ -1,0 +1,110 @@
+// NTP タイムスタンプ・era・UTC（Unix 時刻）の変換（ADR 0074 決定 2、第 1 段）。入出力を持たない純粋な核。
+// NTP タイムスタンプは 1900-01-01 UTC からの 32.32 固定小数点の秒で、約 136 年（era）で折り返す。era は、信頼した粗時刻（pivot。Unix 秒）
+// に最も近い（前後およそ 68 年以内の）ものに一意に決める。pivot が信頼できない・範囲外なら変換しない。
+// うるう秒は数えない（NTP と Unix の秒は同じ数え方で、オフセットは固定の 2,208,988,800 秒）。UTC は 1970-01-01 以上 2100-01-01 未満だけを扱う。
+// 内部の UTC は Unix 時刻のナノ秒（Int）。小数部は 2^-32 秒（約 0.23 ナノ秒）単位で、ナノ秒へは四捨五入、ナノ秒から戻すときも四捨五入する。
+
+module hourglass.ntptime
+  targets server
+  trust none
+
+use hourglass.packet.NtpTime;
+use hourglass.packet.new_ntp_time;
+
+pub enum TimeError {
+  // pivot が範囲外（0 以上 2100-01-01 未満の Unix 秒でない）。
+  BadPivot,
+  // タイムスタンプの小数部が 32 ビットでない、または変換した UTC が 1970-01-01 以上 2100-01-01 未満でない。
+  OutOfRange,
+}
+
+pub fn time_error_code(e: &TimeError) -> Int
+  intent "失敗の種類ごとに固有の番号を返す"
+  requires none
+  ensures 1 <= result && result <= 2
+  effects none
+{
+  return match e {
+    TimeError.BadPivot => 1,
+    TimeError.OutOfRange => 2,
+  };
+}
+
+// NTP の秒（1900 年起点）と Unix の秒（1970 年起点）の差。
+pub fn unix_offset() -> Int
+  intent "NTP の秒と Unix の秒の差（2,208,988,800）"
+  requires none
+  ensures result == 2208988800
+  effects none
+{
+  return 2208988800;
+}
+
+// 扱う UTC の上限（2100-01-01 00:00:00 の Unix 秒。この値は含まない）。
+pub fn max_unix_secs() -> Int
+  intent "扱う UTC の上限の Unix 秒（2100-01-01。含まない）"
+  requires none
+  ensures result == 4102444800
+  effects none
+{
+  return 4102444800;
+}
+
+// NTP タイムスタンプを、pivot（信頼した粗時刻）で era を決めて、Unix 時刻のナノ秒にする。
+pub fn ntp_to_unix_ns(t: &NtpTime, pivot_unix_secs: Int) -> Result<Int, TimeError>
+  intent "NTP タイムスタンプを、pivot で era を決めて Unix 時刻のナノ秒にする"
+  requires none
+  ensures none
+  effects none
+{
+  if pivot_unix_secs < 0 || pivot_unix_secs >= 4102444800 {
+    return Err(TimeError.BadPivot);
+  }
+  if t.secs < 0 || t.secs > 4294967295 || t.frac < 0 || t.frac > 4294967295 {
+    return Err(TimeError.OutOfRange);
+  }
+  let base = pivot_unix_secs + 2208988800;
+  // pivot に最も近い era（pivot の NTP 秒との差が半 era 以内になる era）。
+  let era = (base - t.secs + 2147483648) / 4294967296;
+  let mut unix = t.secs + era * 4294967296 - 2208988800;
+  let mut ns = (t.frac * 1000000000 + 2147483648) / 4294967296;
+  if ns >= 1000000000 {
+    ns = ns - 1000000000;
+    unix = unix + 1;
+  }
+  if unix < 0 || unix >= 4102444800 {
+    return Err(TimeError.OutOfRange);
+  }
+  return Ok(unix * 1000000000 + ns);
+}
+
+// Unix 時刻のナノ秒を、NTP タイムスタンプ（era を持たない）にする。
+pub fn unix_ns_to_ntp(ns: Int) -> Result<NtpTime, TimeError>
+  intent "Unix 時刻のナノ秒を NTP タイムスタンプにする"
+  requires none
+  ensures none
+  effects none
+{
+  if ns < 0 || ns >= 4102444800000000000 {
+    return Err(TimeError.OutOfRange);
+  }
+  let whole = ns / 1000000000 + 2208988800;
+  let rem = ns % 1000000000;
+  let mut frac = (rem * 4294967296 + 500000000) / 1000000000;
+  let mut secs = whole;
+  if frac >= 4294967296 {
+    frac = frac - 4294967296;
+    secs = secs + 1;
+  }
+  return Ok(new_ntp_time(secs % 4294967296, frac));
+}
+
+// 0 のタイムスタンプ（RFC 5905 で「未設定」を表す）か。
+pub fn is_zero(t: &NtpTime) -> Bool
+  intent "タイムスタンプが 0（未設定）か"
+  requires none
+  ensures none
+  effects none
+{
+  return t.secs == 0 && t.frac == 0;
+}

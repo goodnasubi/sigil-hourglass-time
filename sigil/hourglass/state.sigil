@@ -1,0 +1,190 @@
+// 時計の同期状態の遷移（ADR 0074 決定 1・5、第 1 段）。入出力を持たない純粋な核。時刻は、状態の外から単調時計の値（ナノ秒）として渡す。
+//   未同期 → 同期: 有効な測定（推定 UTC と誤差上限）を得たとき。起動時と再起動後は必ず未同期から始める。
+//   同期 → ホールドオーバー: 取得が途絶え、発振器誤差の上限が分かっているとき。
+//   ホールドオーバー → 未同期: 最後の有効測定から 15 分を超えた、または増えた誤差上限が 500 ms を超えた（早い方）とき。
+//   即時に未同期: 発振器誤差の上限が不明・信頼が取り消された・時計が不連続（単調時計が戻った）・再起動。
+// ホールドオーバーの間、誤差上限は、経過時間 × 発振器の誤差の上限で増える（決定 5 の供給の判定は dns 側ではなく supply で行う）。
+
+module hourglass.state
+  targets server
+  trust none
+
+use hourglass.sample.aged_bound;
+
+pub enum SyncState {
+  Unsynced,
+  Synced,
+  Holdover,
+}
+
+pub fn sync_state_code(s: &SyncState) -> Int
+  intent "同期状態の番号（0 未同期・1 同期・2 ホールドオーバー）"
+  requires none
+  ensures 0 <= result && result <= 2
+  effects none
+{
+  return match s {
+    SyncState.Unsynced => 0,
+    SyncState.Synced => 1,
+    SyncState.Holdover => 2,
+  };
+}
+
+pub struct Clock {
+  state: SyncState,
+  anchor_mono_ns: Int,
+  anchor_utc_ns: Int,
+  bound_ns: Int,
+  osc_ppb: Option<Int>,
+}
+
+pub fn new_clock() -> Clock
+  intent "起動時の時計（未同期）"
+  requires none
+  ensures none
+  effects none
+{
+  return Clock { state: SyncState.Unsynced, anchor_mono_ns: 0, anchor_utc_ns: 0, bound_ns: 0, osc_ppb: None };
+}
+
+pub enum Event {
+  // 有効な測定: 推定 UTC（ナノ秒）・誤差上限（ナノ秒）・発振器の誤差の上限（10 億分の 1。不明なら None）。
+  Measured(Int, Int, Option<Int>),
+  // 取得の途絶え（有効な測定が続けて得られない）。
+  Lost,
+  // 信頼の取り消し（認証の失敗・時刻源の信頼の喪失など）。
+  TrustRevoked,
+  // 時計の不連続（OS の時計の外部変更・サスペンドなど）。
+  Discontinuity,
+  // 再起動。
+  Restarted,
+}
+
+// ホールドオーバーを続けられる最長（最後の有効測定から。ナノ秒。15 分）。
+pub fn holdover_limit_ns() -> Int
+  intent "ホールドオーバーの最長（15 分、ナノ秒）"
+  requires none
+  ensures result == 900000000000
+  effects none
+{
+  return 900000000000;
+}
+
+// 検証用の時刻を供給できる誤差上限の最大（ナノ秒。500 ms）。
+pub fn max_error_ns() -> Int
+  intent "供給できる誤差上限の最大（500 ms、ナノ秒）"
+  requires none
+  ensures result == 500000000
+  effects none
+{
+  return 500000000;
+}
+
+// 現在の誤差上限（ナノ秒）: 最後の測定の誤差上限に、単調時計の経過と発振器の誤差の上限から増えた分を足す。
+// 経過が負（単調時計が戻った）・発振器の誤差が不明・範囲外のときは None（品質を不明とする）。
+pub fn current_bound(c: &Clock, mono_now: Int) -> Option<Int>
+  intent "最後の測定からの経過を含む現在の誤差上限を求める"
+  requires none
+  ensures none
+  effects none
+{
+  let elapsed = mono_now - c.anchor_mono_ns;
+  if elapsed < 0 {
+    return None;
+  }
+  let ppb = c.osc_ppb.clone()?;
+  return aged_bound(c.bound_ns, elapsed, ppb).ok();
+}
+
+// 時間が進んだときの遷移: 単調時計の後退は即時に未同期。ホールドオーバーは、15 分を超えるか、増えた誤差上限が 500 ms を超えたら未同期。
+pub fn tick(c: &Clock, mono_now: Int) -> Clock
+  intent "時間の経過による遷移（ホールドオーバーの終了、単調時計の後退）"
+  requires none
+  ensures none
+  effects none
+{
+  match c.state {
+    SyncState.Unsynced => {
+      return c.clone();
+    }
+    _ => {}
+  }
+  let elapsed = mono_now - c.anchor_mono_ns;
+  if elapsed < 0 {
+    return new_clock();
+  }
+  match c.state {
+    SyncState.Holdover => {
+      if elapsed > 900000000000 {
+        return new_clock();
+      }
+      match current_bound(&c, mono_now) {
+        Some(b) => {
+          if b > 500000000 {
+            return new_clock();
+          }
+        }
+        None => {
+          return new_clock();
+        }
+      }
+    }
+    _ => {}
+  }
+  return c.clone();
+}
+
+// 事象による遷移。mono_now は事象の時点の単調時計の値。
+pub fn apply(c: &Clock, e: &Event, mono_now: Int) -> Clock
+  intent "事象（測定・途絶え・信頼の取り消し・不連続・再起動）による遷移"
+  requires none
+  ensures none
+  effects none
+{
+  let current = tick(&c, mono_now);
+  return match e {
+    Event.Measured(utc, bound, osc) => measured(&current, utc + 0, bound + 0, &osc, mono_now),
+    Event.Lost => lost(&current),
+    Event.TrustRevoked => new_clock(),
+    Event.Discontinuity => new_clock(),
+    Event.Restarted => new_clock(),
+  };
+}
+
+fn measured(c: &Clock, utc: Int, bound: Int, osc: &Option<Int>, mono_now: Int) -> Clock
+  intent "有効な測定を受けて同期にする（誤差上限や UTC が範囲外なら未同期）"
+  requires none
+  ensures none
+  effects none
+{
+  if utc < 0 || utc > 4102444800000000000 || bound < 0 || bound > 1000000000000000 || mono_now < 0 {
+    return new_clock();
+  }
+  // 起点より前の単調時計は不連続（tick が先に未同期にしている）。ここでは新しい起点にする。
+  return Clock { state: SyncState.Synced, anchor_mono_ns: mono_now, anchor_utc_ns: utc, bound_ns: bound, osc_ppb: osc.clone() };
+}
+
+fn lost(c: &Clock) -> Clock
+  intent "取得の途絶え: 同期はホールドオーバーへ（発振器の誤差が不明なら未同期）。ホールドオーバーと未同期はそのまま"
+  requires none
+  ensures none
+  effects none
+{
+  return match c.state {
+    SyncState.Synced => lost_synced(&c),
+    SyncState.Holdover => c.clone(),
+    SyncState.Unsynced => c.clone(),
+  };
+}
+
+fn lost_synced(c: &Clock) -> Clock
+  intent "同期からの途絶え"
+  requires none
+  ensures none
+  effects none
+{
+  if c.osc_ppb.is_none() {
+    return new_clock();
+  }
+  return Clock { state: SyncState.Holdover, anchor_mono_ns: c.anchor_mono_ns, anchor_utc_ns: c.anchor_utc_ns, bound_ns: c.bound_ns, osc_ppb: c.osc_ppb.clone() };
+}

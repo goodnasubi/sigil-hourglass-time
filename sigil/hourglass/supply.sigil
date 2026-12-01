@@ -1,0 +1,148 @@
+// 期限検証に渡す時刻の供給の判定（ADR 0074 決定 5、第 1 段）。入出力を持たない純粋な核。
+// 推定 UTC と非負の誤差上限の一組を、同期中または有効なホールドオーバーで、誤差上限が 500 ms 以下のときだけ供給する。
+// 未同期・誤差上限の超過・品質が不明（経過が負・発振器の誤差が不明）・範囲外は「供給できない」と明示し、時刻を作らない。
+// 利用先の比較は、誤差を含む区間 [下端, 上端] 全体で成立する条件で行い、Unix 秒へ変換するときは区間を外向き（下端は切り下げ、上端は切り上げ）に丸める。
+//   トークン（rune-auth）: iat <= 下端 かつ 上端 < exp          （猶予 0 秒）
+//   証明書（shield-tls）:  notBefore <= 下端 かつ 上端 <= notAfter
+// 500 ms は供給側の UTC 誤差予算で、有効期間に足す猶予ではない。区間が境界をまたぐときは有効と断定せず、利用先は検証に使えない。
+
+module hourglass.supply
+  targets server
+  trust none
+
+use hourglass.sample.max_utc_ns;
+use hourglass.state.Clock;
+use hourglass.state.SyncState;
+use hourglass.state.current_bound;
+use hourglass.state.max_error_ns;
+use hourglass.state.tick;
+
+pub struct Interval {
+  lower_ns: Int,
+  upper_ns: Int,
+  estimate_ns: Int,
+  bound_ns: Int,
+}
+
+// 区間を作る（下端と上端から。推定値は中点、誤差上限は幅の半分）。利用先の比較（token_valid・cert_valid）の試験に使う。
+pub fn new_interval(lower_ns: Int, upper_ns: Int) -> Interval
+  intent "下端と上端（ナノ秒）から区間を作る"
+  requires 0 <= lower_ns && lower_ns <= upper_ns
+  ensures none
+  effects none
+{
+  return Interval { lower_ns: lower_ns, upper_ns: upper_ns, estimate_ns: (lower_ns + upper_ns) / 2, bound_ns: (upper_ns - lower_ns + 1) / 2 };
+}
+
+pub enum Unavailable {
+  // 未同期。
+  Unsynced,
+  // 誤差上限が 500 ms を超える。
+  ErrorTooLarge,
+  // 品質が不明（単調時計の後退・発振器の誤差が不明・範囲外）。
+  QualityUnknown,
+  // 推定 UTC の区間が扱える範囲（1970-01-01 以上 2100-01-01 以下）を外れる。
+  OutOfRange,
+}
+
+pub fn unavailable_code(u: &Unavailable) -> Int
+  intent "供給できない理由の番号（1 未同期・2 誤差上限の超過・3 品質が不明・4 範囲外）"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match u {
+    Unavailable.Unsynced => 1,
+    Unavailable.ErrorTooLarge => 2,
+    Unavailable.QualityUnknown => 3,
+    Unavailable.OutOfRange => 4,
+  };
+}
+
+pub enum Supply {
+  Available(Interval),
+  NotAvailable(Unavailable),
+}
+
+fn interval_of(c: &Clock, mono_now: Int, read_error_ns: Int) -> Result<Interval, Unavailable>
+  intent "供給の判定の本体（失敗は供給できない理由）"
+  requires none
+  ensures none
+  effects none
+{
+  if read_error_ns < 0 || read_error_ns > 1000000000 {
+    return Err(Unavailable.QualityUnknown);
+  }
+  let now = tick(&c, mono_now);
+  match now.state {
+    SyncState.Unsynced => {
+      return Err(Unavailable.Unsynced);
+    }
+    _ => {}
+  }
+  let aged = current_bound(&now, mono_now).ok_or(Unavailable.QualityUnknown)?;
+  let bound = aged + read_error_ns;
+  if bound > max_error_ns() {
+    return Err(Unavailable.ErrorTooLarge);
+  }
+  let estimate = now.anchor_utc_ns + (mono_now - now.anchor_mono_ns);
+  let lower = estimate - bound;
+  let upper = estimate + bound;
+  if lower < 0 || upper > max_utc_ns() {
+    return Err(Unavailable.OutOfRange);
+  }
+  return Ok(Interval { lower_ns: lower, upper_ns: upper, estimate_ns: estimate, bound_ns: bound });
+}
+
+// 供給の判定。read_error_ns は読み取り・換算・量子化の誤差（0 以上 1 秒以下）で、誤差上限に足す。
+pub fn supply(c: &Clock, mono_now: Int, read_error_ns: Int) -> Supply
+  intent "時計の状態から、推定 UTC と誤差上限の一組を供給できるかを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return match interval_of(&c, mono_now, read_error_ns) {
+    Ok(iv) => Supply.Available(iv),
+    Err(u) => Supply.NotAvailable(u),
+  };
+}
+
+// Unix 秒へ変換した区間の下端（切り下げ）。
+pub fn lower_secs(iv: &Interval) -> Int
+  intent "区間の下端を Unix 秒にする（切り下げ）"
+  requires none
+  ensures none
+  effects none
+{
+  return iv.lower_ns / 1000000000;
+}
+
+// Unix 秒へ変換した区間の上端（切り上げ）。
+pub fn upper_secs(iv: &Interval) -> Int
+  intent "区間の上端を Unix 秒にする（切り上げ）"
+  requires none
+  ensures none
+  effects none
+{
+  return (iv.upper_ns + 999999999) / 1000000000;
+}
+
+// トークンの期限（rune-auth、ADR 0037）: `iat <= 下端` かつ `上端 < exp`（猶予 0 秒）。区間全体で成立するときだけ有効。
+pub fn token_valid(iat: Int, exp: Int, iv: &Interval) -> Bool
+  intent "誤差を含む区間全体で、トークンの iat <= 時刻 < exp が成り立つか"
+  requires none
+  ensures none
+  effects none
+{
+  return iat <= lower_secs(&iv) && upper_secs(&iv) < exp;
+}
+
+// 証明書の有効期間（shield-tls、ADR 0063 決定 2）: `notBefore <= 下端` かつ `上端 <= notAfter`（両端を含む）。
+pub fn cert_valid(not_before: Int, not_after: Int, iv: &Interval) -> Bool
+  intent "誤差を含む区間全体で、証明書の notBefore <= 時刻 <= notAfter が成り立つか"
+  requires none
+  ensures none
+  effects none
+{
+  return not_before <= lower_secs(&iv) && upper_secs(&iv) <= not_after;
+}

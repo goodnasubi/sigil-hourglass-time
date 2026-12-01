@@ -1,0 +1,122 @@
+// うるう秒の通知（LI）の扱い（ADR 0074 決定 2、第 1 段）。入出力を持たない純粋な核。
+// うるう秒は認証済み時刻源の LI に従い、smear は採用しない。LI=1 は当日の最後の分が 61 秒、LI=2 は 59 秒、LI=3 は時計が未同期（警報）。
+// LI=1・2 の通知は、UTC の当日が 6 月 30 日か 12 月 31 日（うるう秒が入りうる月末）のときだけ有効とし、それ以外の日の通知は矛盾として扱う。
+// 複数の時刻源の通知が食い違う場合も矛盾で、呼び出し側は時刻を未同期にする（ADR 0074 決定 2）。
+
+module hourglass.leap
+  targets server
+  trust none
+
+pub enum LeapMerge {
+  // すべての有効な時刻源が同じ通知（0・1・2）を示す。
+  Agree(Int),
+  // 通知が食い違う、または月末でない日に LI=1・2 がある。
+  Conflict,
+  // 有効な時刻源がない（すべて LI=3 または空）。
+  NoSource,
+}
+
+// Unix 秒から、UTC の（月, 日）を求める（1970-01-01 以上。グレゴリオ暦）。
+fn month_day(unix_secs: Int) -> (Int, Int)
+  intent "Unix 秒から UTC の月と日を求める"
+  requires 0 <= unix_secs
+  ensures none
+  effects none
+{
+  let z = unix_secs / 86400 + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let mut m = mp + 3;
+  if mp >= 10 {
+    m = mp - 9;
+  }
+  return (m, d);
+}
+
+// うるう秒が入りうる日（UTC の 6 月 30 日と 12 月 31 日）か。
+pub fn is_leap_day(unix_secs: Int) -> Bool
+  intent "UTC の日が 6 月 30 日か 12 月 31 日か"
+  requires 0 <= unix_secs
+  ensures none
+  effects none
+{
+  let (m, d) = month_day(unix_secs);
+  return (m == 6 && d == 30) || (m == 12 && d == 31);
+}
+
+// 通知（LI）が、その UTC の日に有効か。LI=0 はいつでも有効、LI=1・2 は月末（6/30・12/31）だけ、LI=3 は通知ではない（無効）。
+pub fn leap_notice_valid(li: Int, unix_secs: Int) -> Bool
+  intent "LI の通知がその日に有効か"
+  requires 0 <= unix_secs
+  ensures none
+  effects none
+{
+  if li == 0 {
+    return true;
+  }
+  if li == 1 || li == 2 {
+    return is_leap_day(unix_secs);
+  }
+  return false;
+}
+
+// 複数の時刻源の LI をまとめる。LI=3（未同期）の時刻源は数えない。残りが全部同じで、その日に有効なら Agree、食い違い・無効なら Conflict。
+pub fn merge_leap(lis: &List<Int>, unix_secs: Int) -> LeapMerge
+  intent "複数の時刻源のうるう秒の通知をまとめる"
+  requires 0 <= unix_secs
+  ensures none
+  effects none
+{
+  let mut seen = false;
+  let mut value = 0;
+  let mut i = 0;
+  while i < lis.len() {
+    match lis.get(i) {
+      Some(li) => {
+        if li < 0 || li > 3 {
+          return LeapMerge.Conflict;
+        }
+        if li != 3 {
+          if !seen {
+            seen = true;
+            value = li + 0;
+          } else if value != li {
+            return LeapMerge.Conflict;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if !seen {
+    return LeapMerge.NoSource;
+  }
+  if !leap_notice_valid(value, unix_secs) {
+    return LeapMerge.Conflict;
+  }
+  return LeapMerge.Agree(value);
+}
+
+// 当日の最後の分の長さ（秒）。通知が有効で LI=1 なら 61、LI=2 なら 59。そのほかは 60。
+pub fn last_minute_length(li: Int, unix_secs: Int) -> Int
+  intent "当日の最後の分の長さ（61・60・59）"
+  requires 0 <= unix_secs
+  ensures result == 59 || result == 60 || result == 61
+  effects none
+{
+  if !leap_notice_valid(li, unix_secs) {
+    return 60;
+  }
+  if li == 1 {
+    return 61;
+  }
+  if li == 2 {
+    return 59;
+  }
+  return 60;
+}

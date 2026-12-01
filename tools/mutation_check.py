@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+STAGE2 = {"ntpnet.sigil", "ntpserver.sigil", "ntpclient.sigil", "ratelimit.sigil", "sources.sigil"}
+
 # (ファイル, 元の記述, 壊した記述, 守っている規則)
 MUTATIONS = [
     ("hourglass/sample.sigil", "let sum = s.t1 - s.t2 + (s.t4 - s.t3);", "let sum = s.t2 - s.t1 + (s.t3 - s.t4);", "オフセットの符号（ローカル − 基準。RFC 5905 の θ と逆）"),
@@ -37,6 +39,32 @@ MUTATIONS = [
     ("hourglass/supply.sigil", "return iat <= lower_secs(&iv) && upper_secs(&iv) < exp;", "return iat <= lower_secs(&iv) && upper_secs(&iv) <= exp;", "トークンの期限（猶予 0 秒）"),
     ("hourglass/leap.sigil", "return (m == 6 && d == 30) || (m == 12 && d == 31);", "return (m == 6 && d == 29) || (m == 12 && d == 31);", "うるう秒が入りうる日"),
     ("hourglass/leap.sigil", "    return is_leap_day(unix_secs);", "    return true;", "月末でない日の LI=1・2 は無効"),
+    # 第 2 段（試験は hourtest/nettest.sigil）
+    ("hourglass/ntpserver.sigil", "if f.count >= f.limit {", "if f.count > f.limit {", "同時処理 256 の上限（257 件目は破棄）"),
+    ("hourglass/ntpserver.sigil", "    li = 3;\n    stratum = 0;", "    li = 3;\n    stratum = 16;", "未同期の応答は stratum 16 を 0 に写す"),
+    ("hourglass/ntpserver.sigil", "    li = 3;\n    stratum = 0;", "    li = 0;\n    stratum = 0;", "未同期の応答は LI=3"),
+    ("hourglass/ntpserver.sigil", "if req.mode != 3 {", "if req.mode != 4 {", "mode 3 以外の入力は応答しない"),
+    ("hourglass/ratelimit.sigil", "allowed = e.count <= limit;", "allowed = e.count < limit;", "受信レート 20 件目は受理"),
+    ("hourglass/ratelimit.sigil", "if now - e.start >= window || now < e.start {", "if now - e.start > window || now < e.start {", "窓の境界"),
+    ("hourglass/ntpclient.sigil", "if d > 1024 {", "if d > 2048 {", "ポーリング間隔の上限 1,024 秒"),
+    ("hourglass/ntpclient.sigil", "return now_mono_ns - p.last_send_mono_ns >= p.interval_s * 1000000000;", "return now_mono_ns - p.last_send_mono_ns > p.interval_s * 1000000000;", "送信は間隔（64 秒）ちょうどから"),
+    ("hourglass/ntpclient.sigil", "return now_mono_ns - p.last_send_mono_ns >= p.interval_s * 1000000000;", "return now_mono_ns - p.last_send_mono_ns >= p.interval_s * 500000000;", "間隔より早く送らない"),
+    ("hourglass/ntpclient.sigil", "SourceStatus.Active, 64, false, p.last_send_mono_ns, None), Action.Accepted(m)", "SourceStatus.Active, p.interval_s, false, p.last_send_mono_ns, None), Action.Accepted(m)", "有効な応答で 64 秒に戻る"),
+    ("hourglass/ntpclient.sigil", "if k == \"DENY\" || k == \"RSTR\" {", "if k == \"DENY\" {", "RSTR も無効化する"),
+    ("hourglass/ntpclient.sigil", "if k == \"RATE\" {", "if k == \"RAT3\" {", "RATE は間隔を 2 倍にする"),
+    ("hourglass/ntpclient.sigil", "if k == \"NTSN\" {", "if k == \"NTS3\" {", "NTSN は NTS-KE の再実行を要求する"),
+    ("hourglass/ntpclient.sigil", "Action.Disabled(code) => \"ERROR\",", "Action.Disabled(code) => \"WARN\",", "DENY・RSTR の無効化は ERROR"),
+    ("hourglass/ntpclient.sigil", "if now_mono_ns > q.deadline_mono_ns {", "if now_mono_ns > q.deadline_mono_ns + 1000000000 {", "期限後の応答は採用しない"),
+    ("hourglass/ntpclient.sigil", "if code == reject_unmatched() {", "if code == reject_bad_time() {", "対応しない応答は無視し、応答待ちを残す"),
+    ("hourglass/ntpclient.sigil", "return (failed_poll(&p), Action.Failed(code));", "return (poll_copy(&p), Action.Failed(code));", "送信の失敗は応答待ちを消して間隔を 2 倍にする"),
+    ("hourglass/sample.sigil", "error_bound_ns: m.error_bound_ns + add };", "error_bound_ns: m.error_bound_ns };", "時計の量子化の不確かさを誤差上限へ足す"),
+    ("hourglass/ntpclient.sigil", "return t1_utc_ns + e;", "return t1_utc_ns + 1000;", "受信の時刻は単調時計の経過から作る"),
+    ("hourglass/ntpnet.sigil", "d.root_dispersion = d.root_dispersion + 65536;", "d.root_dispersion = d.root_dispersion;", "実機の応答は秒単位の時計の不確かさを root dispersion に含める"),
+    ("hourglass/ntpnet.sigil", "if d.precision < 0 {", "if d.precision < -30 {", "実機の応答は精度 1 秒を名乗る"),
+    ("hourglass/sources.sigil", "if s.count > max_sources() {", "if s.count > max_sources() + 1 {", "源は 8 まで（9 は上限超過）"),
+    ("hourglass/sources.sigil", "if s.count == 1 {", "if s.count == 0 {", "1 源は劣化して採用"),
+    ("hourglass/sources.sigil", "return 250000000;", "return 0;", "単一源の上乗せ"),
+    ("hourglass/sources.sigil", "empty: s.empty || nlo > nhi,", "empty: s.empty,", "交差が空なら矛盾"),
 ]
 
 
@@ -53,7 +81,8 @@ def main():
             if a not in s:
                 sys.exit("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (f, a))
             open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
-            r = subprocess.run([sigil, "run", "--root", ".", "hourtest/coretest.sigil", "run"], cwd=work, capture_output=True, text=True, timeout=600)
+            test = "hourtest/nettest.sigil" if (os.path.basename(f) in STAGE2 or "量子化" in why) else "hourtest/coretest.sigil"
+            r = subprocess.run([sigil, "run", "--root", ".", test, "run"], cwd=work, capture_output=True, text=True, timeout=600)
             out = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
             applied += 1
             if out == "0":

@@ -1,0 +1,119 @@
+// 複数の時刻源の測定の集約（ADR 0074 決定 2・第 2 段）。入出力を持たない純粋な部品。
+// 各源の測定は、オフセットの区間 [offset - bound, offset + bound] として扱い、全源の区間の交差を取る。
+//   源の数 2〜8: 受け付ける（交差の中点を採用。誤差上限は交差の幅の半分）。交差が空なら信頼の取り消し（TrustRevoked）。
+//   源の数 1: 劣化（単一源の上乗せ 250 ms を誤差上限に足す。これは typesafe-ai 判定のない初版の値）。
+//   源の数 0: 源なし。 源の数 9 以上: 上限超過（拒否）。
+
+module hourglass.sources
+  targets server
+  trust none
+
+pub fn max_sources() -> Int
+  intent "受け付ける源の最大数（8）"
+  requires none
+  ensures result == 8
+  effects none
+{
+  return 8;
+}
+
+pub fn single_source_penalty_ns() -> Int
+  intent "単一源のときに誤差上限へ足す上乗せ（250 ms。初版の値）"
+  requires none
+  ensures result == 250000000
+  effects none
+{
+  return 250000000;
+}
+
+pub struct SourceSet {
+  count: Int,
+  lo_ns: Int,
+  hi_ns: Int,
+  empty: Bool,
+  single_bound_ns: Int,
+}
+
+pub fn set_new() -> SourceSet
+  intent "空の集合"
+  requires none
+  ensures none
+  effects none
+{
+  return SourceSet { count: 0, lo_ns: 0, hi_ns: 0, empty: false, single_bound_ns: 0 };
+}
+
+// 源を 1 つ足す。offset_ns はオフセット（local − reference）、bound_ns は非負の誤差上限。範囲外の値は空の交差にする。
+pub fn set_add(s: &SourceSet, offset_ns: Int, bound_ns: Int) -> SourceSet
+  intent "源の測定を集合へ足す（区間の交差を更新する）"
+  requires none
+  ensures none
+  effects none
+{
+  let lo = offset_ns - bound_ns;
+  let hi = offset_ns + bound_ns;
+  if bound_ns < 0 {
+    return SourceSet { count: s.count + 1, lo_ns: s.lo_ns, hi_ns: s.hi_ns, empty: true, single_bound_ns: bound_ns };
+  }
+  if s.count == 0 {
+    return SourceSet { count: 1, lo_ns: lo, hi_ns: hi, empty: false, single_bound_ns: bound_ns };
+  }
+  let nlo = match lo > s.lo_ns {
+    true => lo,
+    false => s.lo_ns,
+  };
+  let nhi = match hi < s.hi_ns {
+    true => hi,
+    false => s.hi_ns,
+  };
+  return SourceSet { count: s.count + 1, lo_ns: nlo, hi_ns: nhi, empty: s.empty || nlo > nhi, single_bound_ns: s.single_bound_ns };
+}
+
+pub enum Verdict {
+  // 源がない。
+  NoSource,
+  // 上限（8）を超えた。
+  OverLimit,
+  // 交差が空（源が互いに矛盾する）。信頼の取り消し。
+  Conflict,
+  // 採用: オフセット・誤差上限・源の数。
+  Combined(Int, Int, Int),
+}
+
+pub fn verdict_code(v: &Verdict) -> Int
+  intent "判定の番号（0 源なし・1 上限超過・2 矛盾・3 採用）"
+  requires none
+  ensures 0 <= result && result <= 3
+  effects none
+{
+  return match v {
+    Verdict.NoSource => 0,
+    Verdict.OverLimit => 1,
+    Verdict.Conflict => 2,
+    Verdict.Combined(o, b, n) => 3,
+  };
+}
+
+pub fn decide(s: &SourceSet) -> Verdict
+  intent "集合から判定する（0 源なし・9 以上は上限超過・交差が空は矛盾・1 源は上乗せ付きで採用）"
+  requires none
+  ensures none
+  effects none
+{
+  if s.count == 0 {
+    return Verdict.NoSource;
+  }
+  if s.count > max_sources() {
+    return Verdict.OverLimit;
+  }
+  if s.empty {
+    return Verdict.Conflict;
+  }
+  if s.count == 1 {
+    let mid1 = (s.lo_ns + s.hi_ns) / 2;
+    return Verdict.Combined(mid1, s.single_bound_ns + single_source_penalty_ns(), 1);
+  }
+  let mid = (s.lo_ns + s.hi_ns) / 2;
+  let half = (s.hi_ns - s.lo_ns + 1) / 2;
+  return Verdict.Combined(mid, half, s.count);
+}

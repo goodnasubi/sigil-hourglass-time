@@ -1,0 +1,176 @@
+// NTP サーバー（mode 4）の応答の組み立てと、UDP の待ち受け（ADR 0074 決定 2・決定 6 の段 2）。閉域の試験環境に限る（本番配布の入口は開かない）。
+// 応答の組み立て（answer）は、入出力を持たない純粋な関数で、受信と送信の時刻（注入した UTC）を引数で受け取る。待ち受けのループ（serve_udp）は、
+// 注入した UTC（起動時の UTC と、単調時計の経過）を使う。ホストの壁時計は読まない・補正しない（段 4）。
+// 受け付ける要求: mode 3 の NTPv4 だけ（第 1 段の decode_packet）。48 バイト未満・1,232 バイト超・VN が 4 でない・mode が 3 以外・
+// 受信レートの超過・同時処理数の超過は、応答せず破棄する。応答は 48 バイト（要求の長さ以下。拡張フィールドも MAC も付けない。認証は段 3）。
+// 未同期のサーバーは、同期済みの時刻として使えない応答（LI=3、stratum は内部では 16 だが、送信時に 0 へ写像する。RFC 5905）を返す。
+// 待受のポートは非特権の高位ポート（既定 5123）。起動側が 123 番へ転送する（応答の送信元は、転送によって要求の宛先ポートに戻る）。
+
+module hourglass.ntpserver
+  targets server
+  trust none
+
+use hourglass.ntptime.unix_ns_to_ntp;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.ratelimit.RateLimiter;
+use hourglass.ratelimit.rate_allow;
+use hourglass.ratelimit.rate_new;
+
+// サーバーの設定。
+pub struct ServerConfig {
+  host: String,
+  port: Int,
+  // 起動時点の UTC（Unix ナノ秒。注入する）。以後は単調時計の経過で進める。
+  base_utc_ns: Int,
+  // 同期済みか。false なら LI=3・stratum 0（内部 16）で応答する。
+  synced: Bool,
+  stratum: Int,
+  ref_id: Bytes,
+  // 参照時刻の UTC（Unix ナノ秒）。同期済みのときの reference timestamp。
+  ref_utc_ns: Int,
+  // 応答に載せる root delay・root dispersion（NTP の短い形式 16.16）と精度の指数。
+  root_delay: Int,
+  root_dispersion: Int,
+  precision: Int,
+  // うるう秒の通知（0・1・2）。同期済みのときだけ載せる。
+  leap: Int,
+  // 受信レート: 1 窓あたりの要求数・窓の長さ（ナノ秒）・状態表の上限。
+  rate_limit: Int,
+  rate_window_ns: Int,
+  rate_cap: Int,
+  // 同時処理数の上限。
+  max_inflight: Int,
+  // 受信する 1 データグラムの最大のバイト数（これを超えるものは読み捨てる）。
+  udp_max: Int,
+}
+
+// 閉域の試験用の既定: 127.0.0.1 の 5123・同期済み・stratum 2・精度 2^-20 秒・root delay 0・root dispersion 約 1 ms（16.16 で 66）。
+pub fn default_server_config(base_utc_ns: Int) -> ServerConfig
+  intent "閉域の試験用の既定のサーバー設定を返す（待受は 127.0.0.1 の 5123）"
+  requires none
+  ensures none
+  effects none
+{
+  return ServerConfig { host: "127.0.0.1", port: 5123, base_utc_ns: base_utc_ns, synced: true, stratum: 2, ref_id: "LOCL".as_bytes(), ref_utc_ns: base_utc_ns, root_delay: 0, root_dispersion: 66, precision: 0 - 20, leap: 0, rate_limit: 20, rate_window_ns: 1000000000, rate_cap: 10000, max_inflight: 256, udp_max: 1232 };
+}
+
+// 設定の範囲を検査する。
+pub fn server_config_ok(c: &ServerConfig) -> Bool
+  intent "サーバー設定の値が範囲内か"
+  requires none
+  ensures none
+  effects none
+{
+  return c.port >= 0 && c.port <= 65535 && c.base_utc_ns >= 0 && c.base_utc_ns < 4102444800000000000 && c.stratum >= 1 && c.stratum <= 15 && c.ref_id.byte_len() == 4 && c.ref_utc_ns >= 0 && c.root_delay >= 0 && c.root_delay <= 4294967295 && c.root_dispersion >= 0 && c.root_dispersion <= 4294967295 && c.precision >= 0 - 64 && c.precision <= 0 && c.leap >= 0 && c.leap <= 2 && c.rate_limit >= 1 && c.rate_window_ns >= 1 && c.rate_cap >= 1 && c.max_inflight >= 1 && c.udp_max >= 48 && c.udp_max <= 65507;
+}
+
+// 同時処理数の管理。処理を始めるとき admit、終わったとき release。上限に達していたら admit は false（その UDP は応答せず破棄する）。
+pub struct Inflight {
+  limit: Int,
+  count: Int,
+}
+
+pub fn inflight_new(limit: Int) -> Inflight
+  intent "同時処理数の管理を作る"
+  requires 1 <= limit
+  ensures none
+  effects none
+{
+  return Inflight { limit: limit, count: 0 };
+}
+
+pub fn admit(f: &mut Inflight) -> Bool
+  intent "処理を始めてよいか（上限未満なら数を増やして true）"
+  requires none
+  ensures none
+  effects none
+{
+  if f.count >= f.limit {
+    return false;
+  }
+  f.count = f.count + 1;
+  return true;
+}
+
+pub fn release(f: &mut Inflight)
+  intent "処理が終わったので数を減らす"
+  requires none
+  ensures none
+  effects none
+{
+  if f.count > 0 {
+    f.count = f.count - 1;
+  }
+}
+
+// 要求（バイト列）に対する応答（バイト列）を組み立てる。None なら応答しない（破棄）。rx_utc_ns・tx_utc_ns は、要求を受け取った UTC と、応答を送る UTC（注入）。
+pub fn answer(c: &ServerConfig, data: &Bytes, rx_utc_ns: Int, tx_utc_ns: Int) -> Option<Bytes>
+  intent "NTP の要求（mode 3）に対する応答（mode 4、48 バイト）を組み立てる。要求が対象外なら None"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() < 48 || data.byte_len() > 1232 {
+    return None;
+  }
+  let req = decode_packet(&data).ok()?;
+  if req.mode != 3 {
+    return None;
+  }
+  let rx = unix_ns_to_ntp(rx_utc_ns).ok()?;
+  let tx = unix_ns_to_ntp(tx_utc_ns).ok()?;
+  let refts = unix_ns_to_ntp(c.ref_utc_ns).ok()?;
+  let mut li = 0;
+  let mut stratum = c.stratum;
+  let mut ref_id = c.ref_id.clone();
+  let mut ref_time = refts;
+  let mut root_delay = c.root_delay;
+  let mut root_dispersion = c.root_dispersion;
+  if c.synced {
+    li = c.leap;
+  } else {
+    // 未同期: 内部の stratum 16 は、送信時に 0 へ写像する。参照 ID と参照時刻は 0（KoD ではない。LI=3 が未同期を示す）。
+    li = 3;
+    stratum = 0;
+    ref_id = Bytes.new();
+    ref_id.push_u32_be(0);
+    ref_time = new_ntp_time(0, 0);
+    root_delay = 0;
+    root_dispersion = 0;
+  }
+  let resp = new_packet(li, 4, stratum, req.poll, c.precision, root_delay, root_dispersion, ref_id, ref_time, req.xmit_ts.clone(), rx, tx);
+  return encode_packet(&resp).ok();
+}
+
+// 受信の入口: レートと同時処理数を調べてから answer を呼ぶ。host は接続元（レートの単位）。now_mono_ns はレートの窓に使う単調時計。
+pub fn handle_datagram(c: &ServerConfig, rate: &mut RateLimiter, inflight: &mut Inflight, data: &Bytes, host: &String, now_mono_ns: Int, rx_utc_ns: Int, tx_utc_ns: Int) -> Option<Bytes>
+  intent "受信した 1 データグラムを処理する（受信レート・同時処理数・長さ・mode の順に調べ、破棄するなら None）"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() < 48 {
+    return None;
+  }
+  if !admit(&mut inflight) {
+    return None;
+  }
+  let mut out = None;
+  if rate_allow(&mut rate, &host, now_mono_ns) {
+    out = answer(&c, &data, rx_utc_ns, tx_utc_ns);
+  }
+  release(&mut inflight);
+  return out;
+}
+
+pub fn new_rate(c: &ServerConfig) -> RateLimiter
+  intent "設定どおりの受信レートの制限を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return rate_new(c.rate_limit, c.rate_window_ns, c.rate_cap);
+}

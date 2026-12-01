@@ -1,0 +1,54 @@
+// hourglass-time の NTP サーバー（ADR 0074 決定 6 の第 2 段）。UDP の mode 3 の要求に mode 4 で答える。
+//
+// 使い方: ntpd
+// 環境変数:
+//   HOURGLASS_NTP_HOST     待ち受けのアドレス（既定 127.0.0.1）
+//   HOURGLASS_NTP_PORT     UDP のポート（既定 5123。特権ポートの 123 へは起動側が転送する）
+//   HOURGLASS_NTP_BUDGET   処理するデータグラムの数（既定は負＝止まらない。試験用）
+//   HOURGLASS_NTP_UNSYNCED `1` のとき、未同期として答える（LI=3・stratum 0）。試験用
+// 戻り値は処理した数（待ち受けに失敗したら -1）。
+
+module hourglass.ntpd
+  targets server
+  trust none
+
+use hourglass.ntpnet.bind;
+use hourglass.ntpnet.serve_loop;
+use hourglass.ntpserver.default_server_config;
+use hourglass.ntpserver.server_config_ok;
+
+fn env_int(name: String, default: Int) -> Int
+  intent "環境変数を整数として読む（なければ既定）"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "NTP サーバーを起動する"
+  requires none
+  ensures none
+  effects clock, env, net.server, task.suspend
+{
+  let mut c = default_server_config(0);
+  let host = env.get(&"HOURGLASS_NTP_HOST").unwrap_or("");
+  if host != "" {
+    c.host = host;
+  }
+  c.port = env_int("HOURGLASS_NTP_PORT", 5123);
+  c.synced = env_int("HOURGLASS_NTP_UNSYNCED", 0) != 1;
+  if !server_config_ok(&c) {
+    return 0 - 1;
+  }
+  match bind(&c) {
+    Ok(s) => {
+      let mut sock = s;
+      return serve_loop(&mut sock, &c, env_int("HOURGLASS_NTP_BUDGET", 0 - 1));
+    }
+    Err(e) => {
+      return 0 - 1;
+    }
+  }
+}

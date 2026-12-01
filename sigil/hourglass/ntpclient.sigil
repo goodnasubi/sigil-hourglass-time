@@ -1,0 +1,527 @@
+// NTP クライアント（mode 3 の要求と、mode 4 の応答の検証）、ポーリング間隔・バックオフ・KoD の扱い（ADR 0074 決定 2・決定 6 の段 2）。
+// 入出力を持たない純粋な核（第 1 段の packet・ntptime・sample・leap）の上に、時刻源ごとの状態機械を載せる。時刻は引数（単調時計のナノ秒・UTC のナノ秒）で受け取る。
+//
+// ポーリング間隔（時刻源ごと。秒）: 初期は 64。有効な応答が戻ったとき、直前に失敗（応答なし・不正な応答・RATE）がなければ、
+//   オフセットの絶対値が 100 ms 未満（安定）のとき 2 倍（上限 1,024）、そうでなければ 64 に戻す。直前に失敗があったときは 64 に戻す。
+//   失敗（有効な応答が期限内に戻らない・応答が不正）と KoD の `RATE` は、間隔を 2 倍（上限 1,024）にして従う。間隔が 64 秒より短くなることはなく、
+//   同じ時刻源へ、間隔より早く要求を送らない（送信レート）。
+// KoD: `RATE` は間隔を 2 倍。`DENY`・`RSTR` はその時刻源を無効にし、ERROR を記録する（action_level）。`NTSN` は、NTS-KE の再実行を要求する状態へ遷移する
+//   （NTS-KE 自体は段 3）。それ以外の KoD は失敗として扱う。
+// 応答の対応付け: 発行済みの要求（送信時刻 T1）と一致する応答だけを、期限（既定 5 秒）内に一度だけ採用する。対応のない応答（未送信・期限後・再送された応答）は採用しない。
+
+module hourglass.ntpclient
+  targets server
+  trust none
+
+use hourglass.leap.leap_notice_valid;
+use hourglass.ntptime.is_zero;
+use hourglass.ntptime.ntp_to_unix_ns;
+use hourglass.ntptime.unix_ns_to_ntp;
+use hourglass.packet.NtpTime;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.kod_code;
+use hourglass.packet.matches_request;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.packet.packet_error_code;
+use hourglass.sample.Measurement;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.sample.precision_to_ns;
+use hourglass.sample.short_to_ns;
+
+// ポーリング間隔の下限・上限（秒）と、応答を待つ期限（ナノ秒）。
+pub fn min_poll_s() -> Int
+  intent "ポーリング間隔の下限（秒）"
+  requires none
+  ensures result == 64
+  effects none
+{
+  return 64;
+}
+
+pub fn max_poll_s() -> Int
+  intent "ポーリング間隔の上限（秒）"
+  requires none
+  ensures result == 1024
+  effects none
+{
+  return 1024;
+}
+
+pub fn reply_timeout_ns() -> Int
+  intent "要求に対する応答を待つ期限（ナノ秒。5 秒）"
+  requires none
+  ensures result == 5000000000
+  effects none
+{
+  return 5000000000;
+}
+
+// 安定とみなすオフセットの絶対値の上限（ナノ秒。100 ms 未満）。
+pub fn stable_offset_ns() -> Int
+  intent "間隔を延ばしてよいとみなすオフセットの絶対値の上限（100 ms）"
+  requires none
+  ensures result == 100000000
+  effects none
+{
+  return 100000000;
+}
+
+// ---- 要求と応答 ----
+
+fn zero4() -> Bytes
+  intent "4 バイトの 0（参照 ID）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u32_be(0);
+  return b;
+}
+
+// 要求（mode 3）を作る。t1_utc_ns はクライアントの送信時刻（UTC）。nonce（0〜1023）で、送信時刻の小数部の下位 10 ビットを置き換える（なりすまし応答の予測を難しくする）。
+// 戻り値は、要求のバイト列と、実際に載せた送信時刻（応答の対応付けと、オフセットの計算の T1）。
+pub fn build_request(t1_utc_ns: Int, nonce: Int) -> Option<(Bytes, NtpTime)>
+  intent "NTP の要求（mode 3）を作る。送信時刻の小数部の下位 10 ビットを nonce にする"
+  requires none
+  ensures none
+  effects none
+{
+  if nonce < 0 || nonce > 1023 {
+    return None;
+  }
+  let base = unix_ns_to_ntp(t1_utc_ns).ok()?;
+  let frac = base.frac - base.frac % 1024 + nonce;
+  let t1 = new_ntp_time(base.secs, frac);
+  let req = new_packet(0, 3, 0, 6, 0 - 20, 0, 0, zero4(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), t1.clone());
+  let wire = encode_packet(&req).ok()?;
+  return Some((wire, t1));
+}
+
+pub enum Reply {
+  // 有効な測定（オフセット・往復遅延・誤差上限）と、応答の LI・stratum。
+  Measured(Measurement, Int, Int),
+  // KoD（stratum 0 の応答。4 文字のコード）。
+  Kiss(String),
+  // 使えない応答（理由の番号）。
+  Rejected(Int),
+}
+
+// 使えない応答の理由。1〜9 は PacketError の番号（復号の失敗）。
+pub fn reject_unmatched() -> Int
+  intent "理由: 発行済みの要求に対応しない（送信時刻が違う・0）"
+  requires none
+  ensures result == 20
+  effects none
+{
+  return 20;
+}
+
+pub fn reject_unsynchronized() -> Int
+  intent "理由: サーバーが未同期（LI=3）"
+  requires none
+  ensures result == 21
+  effects none
+{
+  return 21;
+}
+
+pub fn reject_bad_stratum() -> Int
+  intent "理由: stratum が 1〜15 でない"
+  requires none
+  ensures result == 22
+  effects none
+{
+  return 22;
+}
+
+pub fn reject_zero_timestamp() -> Int
+  intent "理由: 受信時刻か送信時刻が 0"
+  requires none
+  ensures result == 23
+  effects none
+{
+  return 23;
+}
+
+pub fn reject_bad_leap() -> Int
+  intent "理由: うるう秒の通知が、その日に有効でない"
+  requires none
+  ensures result == 24
+  effects none
+{
+  return 24;
+}
+
+pub fn reject_bad_time() -> Int
+  intent "理由: 時刻の変換ができない（範囲外）"
+  requires none
+  ensures result == 25
+  effects none
+{
+  return 25;
+}
+
+pub fn reject_bad_sample() -> Int
+  intent "理由: 標本が不正（遅延が負・許容を超える・品質の値が範囲外）"
+  requires none
+  ensures result == 26
+  effects none
+{
+  return 26;
+}
+
+fn convert(t: &NtpTime, pivot_secs: Int) -> Result<Int, Int>
+  intent "NTP タイムスタンプを UTC のナノ秒にする（失敗は理由の番号）"
+  requires none
+  ensures none
+  effects none
+{
+  return ntp_to_unix_ns(&t, pivot_secs).map_err(|e| reject_bad_time());
+}
+
+fn evaluate_inner(data: &Bytes, t1: &NtpTime, t4_utc_ns: Int, pivot_secs: Int, max_delay_ns: Int) -> Result<Reply, Int>
+  intent "応答の検証の本体（使えない応答は理由の番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let resp = decode_packet(&data).map_err(|e| packet_error_code(&e))?;
+  if !matches_request(&resp, &t1) {
+    return Err(reject_unmatched());
+  }
+  match kod_code(&resp) {
+    Some(code) => {
+      return Ok(Reply.Kiss(code));
+    }
+    None => {}
+  }
+  if resp.li == 3 {
+    return Err(reject_unsynchronized());
+  }
+  if resp.stratum < 1 || resp.stratum > 15 {
+    return Err(reject_bad_stratum());
+  }
+  if is_zero(&resp.recv_ts) || is_zero(&resp.xmit_ts) {
+    return Err(reject_zero_timestamp());
+  }
+  if !leap_notice_valid(resp.li, t4_utc_ns / 1000000000) {
+    return Err(reject_bad_leap());
+  }
+  let t1_ns = convert(&t1, pivot_secs)?;
+  let t2_ns = convert(&resp.recv_ts, pivot_secs)?;
+  let t3_ns = convert(&resp.xmit_ts, pivot_secs)?;
+  let root_delay = short_to_ns(resp.root_delay).map_err(|e| reject_bad_sample())?;
+  let root_dispersion = short_to_ns(resp.root_dispersion).map_err(|e| reject_bad_sample())?;
+  let precision = precision_to_ns(resp.precision).map_err(|e| reject_bad_sample())?;
+  let sample = new_sample(t1_ns, t2_ns, t3_ns, t4_utc_ns, root_delay, root_dispersion, precision);
+  let m = measure(&sample, max_delay_ns).map_err(|e| reject_bad_sample())?;
+  return Ok(Reply.Measured(m, resp.li, resp.stratum));
+}
+
+// 応答（バイト列）を検証して、測定にする。t1 は要求に載せた送信時刻、t4_utc_ns は応答を受け取った時刻（UTC）。pivot_secs は era を決める粗時刻（Unix 秒）。
+pub fn evaluate_response(data: &Bytes, t1: &NtpTime, t4_utc_ns: Int, pivot_secs: Int, max_delay_ns: Int) -> Reply
+  intent "応答を検証して、有効な測定・KoD・使えない応答のどれかにする"
+  requires none
+  ensures none
+  effects none
+{
+  return match evaluate_inner(&data, &t1, t4_utc_ns, pivot_secs, max_delay_ns) {
+    Ok(r) => r,
+    Err(code) => Reply.Rejected(code),
+  };
+}
+
+// 受信の UTC（T4）を、送信の UTC（T1）に単調時計の経過を足して作る。壁時計が粗くても往復の遅延が保たれる。
+// 下限は T1 の nonce（下位 10 ビット、約 0.24 マイクロ秒未満）より後になる 1 マイクロ秒。経過が負なら 0 とみなす。
+pub fn receive_utc_ns(t1_utc_ns: Int, elapsed_ns: Int) -> Int
+  intent "送信の UTC に単調時計の経過を足して受信の UTC を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut e = elapsed_ns;
+  if e < 1000 {
+    e = 1000;
+  }
+  return t1_utc_ns + e;
+}
+
+// ---- 時刻源ごとのポーリングの状態機械 ----
+
+pub enum SourceStatus {
+  // 要求を送ってよい。
+  Active,
+  // KoD の `DENY`・`RSTR` で無効にした。
+  Disabled,
+  // KoD の `NTSN`: NTS-KE の再実行を要求している（段 3 が実行する）。
+  NeedNtsKe,
+}
+
+pub fn source_status_code(s: &SourceStatus) -> Int
+  intent "時刻源の状態の番号（0 有効・1 無効・2 NTS-KE の再実行を要求）"
+  requires none
+  ensures 0 <= result && result <= 2
+  effects none
+{
+  return match s {
+    SourceStatus.Active => 0,
+    SourceStatus.Disabled => 1,
+    SourceStatus.NeedNtsKe => 2,
+  };
+}
+
+// 送信済みで、応答を待っている要求。
+pub struct Pending {
+  t1: NtpTime,
+  deadline_mono_ns: Int,
+}
+
+pub struct Poll {
+  status: SourceStatus,
+  interval_s: Int,
+  // 直前に失敗（応答なし・不正な応答・RATE）があったか。次の有効な応答で 64 秒に戻す。
+  backoff: Bool,
+  // 最後に要求を送った単調時計（なければ -1）。
+  last_send_mono_ns: Int,
+  pending: Option<Pending>,
+}
+
+pub fn poll_new() -> Poll
+  intent "時刻源のポーリングの状態を作る（有効・間隔 64 秒・未送信）"
+  requires none
+  ensures none
+  effects none
+{
+  return Poll { status: SourceStatus.Active, interval_s: 64, backoff: false, last_send_mono_ns: 0 - 1, pending: None };
+}
+
+pub enum Action {
+  // 有効な測定（採用）。
+  Accepted(Measurement),
+  // 対応のない応答（未送信・期限後・再送）。採用せず、状態を変えない。
+  Ignored,
+  // 応答がなく、期限が来た。
+  Expired,
+  // 使えない応答（理由の番号）。
+  Failed(Int),
+  // KoD の `RATE`: 間隔を 2 倍にして従う。
+  BackedOff,
+  // KoD の `DENY`・`RSTR`: その時刻源を無効にした（ERROR を記録する）。コードを持つ。
+  Disabled(String),
+  // KoD の `NTSN`: NTS-KE の再実行を要求する。
+  RequestNtsKe,
+}
+
+// 動作に対応する記録の水準（"ERROR"・"WARN"・"INFO"。記録しないものは空）。`DENY`・`RSTR` で無効にしたときは ERROR。
+pub fn action_level(a: &Action) -> String
+  intent "動作に対応する記録の水準を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Disabled(code) => "ERROR",
+    Action.RequestNtsKe => "WARN",
+    Action.Expired => "WARN",
+    Action.Failed(code) => "WARN",
+    Action.BackedOff => "INFO",
+    Action.Accepted(m) => "",
+    Action.Ignored => "",
+  };
+}
+
+pub fn action_code(a: &Action) -> Int
+  intent "動作の種類の番号（1 採用・2 無視・3 期限切れ・4 失敗・5 バックオフ・6 無効化・7 NTS-KE の再実行の要求）"
+  requires none
+  ensures 1 <= result && result <= 7
+  effects none
+{
+  return match a {
+    Action.Accepted(m) => 1,
+    Action.Ignored => 2,
+    Action.Expired => 3,
+    Action.Failed(code) => 4,
+    Action.BackedOff => 5,
+    Action.Disabled(code) => 6,
+    Action.RequestNtsKe => 7,
+  };
+}
+
+fn doubled(interval_s: Int) -> Int
+  intent "間隔を 2 倍にする（上限 1,024 秒）"
+  requires none
+  ensures 64 <= result && result <= 1024
+  effects none
+{
+  let d = interval_s * 2;
+  if d > 1024 {
+    return 1024;
+  }
+  if d < 64 {
+    return 64;
+  }
+  return d;
+}
+
+fn with(p: &Poll, status: SourceStatus, interval_s: Int, backoff: Bool, last_send: Int, pending: Option<Pending>) -> Poll
+  intent "ポーリングの状態の複製を、指定の項目を変えて作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Poll { status: status, interval_s: interval_s, backoff: backoff, last_send_mono_ns: last_send, pending: pending };
+}
+
+pub fn poll_copy(p: &Poll) -> Poll
+  intent "ポーリングの状態の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, copy_pending(&p));
+}
+
+fn copy_pending(p: &Poll) -> Option<Pending>
+  intent "応答待ちの要求の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return match p.pending {
+    Some(q) => Some(Pending { t1: q.t1.clone(), deadline_mono_ns: q.deadline_mono_ns }),
+    None => None,
+  };
+}
+
+fn status_of(p: &Poll) -> SourceStatus
+  intent "時刻源の状態の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return match p.status {
+    SourceStatus.Active => SourceStatus.Active,
+    SourceStatus.Disabled => SourceStatus.Disabled,
+    SourceStatus.NeedNtsKe => SourceStatus.NeedNtsKe,
+  };
+}
+
+// 要求を送ってよいか。有効で、応答待ちがなく、前に送ってから間隔（秒）以上たっている（初回は送ってよい）。
+pub fn can_send(p: &Poll, now_mono_ns: Int) -> Bool
+  intent "要求を送ってよいか（送信レート: 間隔より早く送らない）"
+  requires none
+  ensures none
+  effects none
+{
+  match p.status {
+    SourceStatus.Active => {}
+    _ => {
+      return false;
+    }
+  }
+  if p.pending.is_some() {
+    return false;
+  }
+  if p.last_send_mono_ns < 0 {
+    return true;
+  }
+  return now_mono_ns - p.last_send_mono_ns >= p.interval_s * 1000000000;
+}
+
+// 要求を送ったことを記録する（t1 は載せた送信時刻）。送ってはいけないとき（can_send が偽）は、状態を変えない。
+pub fn record_send(p: &Poll, now_mono_ns: Int, t1: &NtpTime) -> Poll
+  intent "要求を送ったことを記録する（送ってはいけないときは変えない）"
+  requires none
+  ensures none
+  effects none
+{
+  if !can_send(&p, now_mono_ns) {
+    return with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, copy_pending(&p));
+  }
+  return with(&p, SourceStatus.Active, p.interval_s, p.backoff, now_mono_ns, Some(Pending { t1: t1.clone(), deadline_mono_ns: now_mono_ns + 5000000000 }));
+}
+
+fn failed_poll(p: &Poll) -> Poll
+  intent "失敗（応答なし・不正な応答・RATE）後の状態: 間隔を 2 倍にし、応答待ちを消す"
+  requires none
+  ensures none
+  effects none
+{
+  return with(&p, SourceStatus.Active, doubled(p.interval_s), true, p.last_send_mono_ns, None);
+}
+
+// 送信そのものが失敗したとき（ソケットを開けない・送れない）の状態。応答待ちを消し、間隔を 2 倍にする（呼び出し側が期限切れを別に待たなくてよい）。
+pub fn on_send_failed(p: &Poll, code: Int) -> (Poll, Action)
+  intent "送信の失敗を扱う（応答待ちを消し、間隔を 2 倍にする）"
+  requires none
+  ensures none
+  effects none
+{
+  return (failed_poll(&p), Action.Failed(code));
+}
+
+// 応答なしで期限が来たときの状態。応答待ちがなく、期限前なら変えない。
+pub fn on_timeout(p: &Poll, now_mono_ns: Int) -> (Poll, Action)
+  intent "応答の期限切れを扱う（間隔を 2 倍にする。上限 1,024 秒）"
+  requires none
+  ensures none
+  effects none
+{
+  match p.pending {
+    Some(q) => {
+      if now_mono_ns < q.deadline_mono_ns {
+        return (with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, copy_pending(&p)), Action.Ignored);
+      }
+      return (failed_poll(&p), Action.Expired);
+    }
+    None => {
+      return (with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, None), Action.Ignored);
+    }
+  }
+}
+
+// 受信した応答を扱う。要求との対応（1 度だけ・期限内）を確かめ、結果に応じて間隔を更新する。
+pub fn on_reply(p: &Poll, data: &Bytes, now_mono_ns: Int, t4_utc_ns: Int, pivot_secs: Int, max_delay_ns: Int) -> (Poll, Action)
+  intent "応答を扱う（対応は 1 度だけ・期限内。有効なら 64 秒に戻し、RATE・失敗は 2 倍、DENY・RSTR は無効化、NTSN は NTS-KE の再実行を要求）"
+  requires none
+  ensures none
+  effects none
+{
+  match p.pending {
+    None => {
+      return (with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, None), Action.Ignored);
+    }
+    Some(q) => {
+      if now_mono_ns > q.deadline_mono_ns {
+        return (failed_poll(&p), Action.Expired);
+      }
+      match evaluate_response(&data, &q.t1, t4_utc_ns, pivot_secs, max_delay_ns) {
+        Reply.Measured(m, a, b) => {
+          return (with(&p, SourceStatus.Active, 64, false, p.last_send_mono_ns, None), Action.Accepted(m));
+        }
+        Reply.Rejected(code) => {
+          if code == reject_unmatched() {
+            return (with(&p, status_of(&p), p.interval_s, p.backoff, p.last_send_mono_ns, copy_pending(&p)), Action.Ignored);
+          }
+          return (failed_poll(&p), Action.Failed(code));
+        }
+        Reply.Kiss(k) => {
+          if k == "RATE" {
+            return (failed_poll(&p), Action.BackedOff);
+          }
+          if k == "DENY" || k == "RSTR" {
+            return (with(&p, SourceStatus.Disabled, p.interval_s, p.backoff, p.last_send_mono_ns, None), Action.Disabled(k));
+          }
+          if k == "NTSN" {
+            return (with(&p, SourceStatus.NeedNtsKe, p.interval_s, p.backoff, p.last_send_mono_ns, None), Action.RequestNtsKe);
+          }
+          return (failed_poll(&p), Action.Failed(reject_unsynchronized()));
+        }
+      }
+    }
+  }
+}

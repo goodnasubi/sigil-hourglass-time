@@ -1,0 +1,682 @@
+// 第 2 段（閉域での相互運用）の試験。注入時計の下で、サーバー・クライアント・時刻源の集約を、決定 2 の表の境界とあわせて確かめる。
+// `run` は 0 か、最初に落ちた番号（グループ × 100 + 項目）を返す。グループ: 1 サーバーの長さの境界・2 未同期の応答・3 同時処理数・4 受信レート・
+// 5 ポーリング間隔・6 KoD・7 要求との対応・8 時刻源の集約・9 途絶えとホールドオーバー。
+
+module hourtest.nettest
+  targets server
+  trust none
+
+use hourglass.ntpclient.Poll;
+use hourglass.ntpclient.action_code;
+use hourglass.ntpclient.action_level;
+use hourglass.ntpclient.build_request;
+use hourglass.ntpclient.can_send;
+use hourglass.ntpclient.on_reply;
+use hourglass.ntpclient.on_send_failed;
+use hourglass.ntpclient.on_timeout;
+use hourglass.ntpclient.poll_new;
+use hourglass.ntpclient.receive_utc_ns;
+use hourglass.ntpclient.record_send;
+use hourglass.ntpclient.source_status_code;
+use hourglass.ntpnet.honest_config;
+use hourglass.ntpserver.admit;
+use hourglass.ntpserver.answer;
+use hourglass.ntpserver.default_server_config;
+use hourglass.ntpserver.handle_datagram;
+use hourglass.ntpserver.inflight_new;
+use hourglass.ntpserver.new_rate;
+use hourglass.ntpserver.release;
+use hourglass.packet.NtpTime;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.new_ext_field;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.packet.with_fields;
+use hourglass.ratelimit.rate_allow;
+use hourglass.ratelimit.rate_new;
+use hourglass.ratelimit.rate_size;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.sample.widen_bound;
+use hourglass.sources.Verdict;
+use hourglass.sources.decide;
+use hourglass.sources.set_add;
+use hourglass.sources.set_new;
+use hourglass.sources.verdict_code;
+use hourglass.state.Event;
+use hourglass.state.apply;
+use hourglass.state.current_bound;
+use hourglass.state.new_clock;
+use hourglass.state.sync_state_code;
+use hourglass.state.tick;
+
+fn t0() -> Int
+  intent "試験の基準の UTC（ナノ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1700000000000000000;
+}
+
+fn sec() -> Int
+  intent "1 秒（ナノ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1000000000;
+}
+
+fn request_of(len: Int) -> Bytes
+  intent "指定の長さの要求（48 以下は先頭の切り詰め。48 を超え 4 の倍数なら拡張フィールドで埋め、それ以外は 0 で埋める）"
+  requires none
+  ensures none
+  effects none
+{
+  let (wire, t1) = build_request(t0(), 5).unwrap_or((Bytes.new(), new_ntp_time(0, 0)));
+  let mut out = Bytes.new();
+  let mut i = 0;
+  if len > 48 && (len - 48) % 4 == 0 && len - 48 >= 16 {
+    let mut body = Bytes.new();
+    while i < len - 48 - 4 {
+      body.push(0);
+      i = i + 1;
+    }
+    let mut fields = List.new();
+    fields.push(new_ext_field(4, body));
+    let base = decode_packet(&wire).unwrap_or(new_packet(0, 3, 0, 0, 0, 0, 0, Bytes.new(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0)));
+    return encode_packet(&with_fields(base, fields, None)).unwrap_or(Bytes.new());
+  }
+  while i < len {
+    out.push(wire.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn len_of(r: Option<Bytes>) -> Int
+  intent "応答の長さ（None は -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Some(b) => b.byte_len() + 0,
+    None => 0 - 1,
+  };
+}
+
+pub fn group1() -> Int
+  intent "サーバーの長さの境界（47 は破棄・48 は応答・1232 は応答が要求以下・1233 は破棄）"
+  requires none
+  ensures none
+  effects none
+{
+  let c = default_server_config(t0());
+  if len_of(answer(&c, &request_of(47), t0(), t0())) != 0 - 1 {
+    return 101;
+  }
+  if len_of(answer(&c, &request_of(48), t0(), t0())) != 48 {
+    return 102;
+  }
+  let r1232 = len_of(answer(&c, &request_of(1232), t0(), t0()));
+  if r1232 < 0 || r1232 > 1232 {
+    return 103;
+  }
+  if len_of(answer(&c, &request_of(1233), t0(), t0())) != 0 - 1 {
+    return 104;
+  }
+  if len_of(answer(&c, &request_of(0), t0(), t0())) != 0 - 1 {
+    return 105;
+  }
+  return 0;
+}
+
+pub fn group2() -> Int
+  intent "未同期の応答（LI=3・stratum 0・参照時刻 0）と、同期の応答（mode 4・stratum 2・元の送信時刻を返す）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = default_server_config(t0());
+  let ok = answer(&c, &request_of(48), t0() + sec(), t0() + sec() + 1000000).unwrap_or(Bytes.new());
+  let p = decode_packet(&ok).unwrap_or(new_packet(0, 0, 0, 0, 0, 0, 0, Bytes.new(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0)));
+  if p.mode != 4 || p.stratum != 2 || p.li != 0 {
+    return 201;
+  }
+  c.synced = false;
+  let un = answer(&c, &request_of(48), t0(), t0()).unwrap_or(Bytes.new());
+  let q = decode_packet(&un).unwrap_or(p.clone());
+  if q.li != 3 || q.stratum != 0 || q.mode != 4 {
+    return 202;
+  }
+  if q.ref_ts.secs != 0 || q.ref_ts.frac != 0 {
+    return 203;
+  }
+  return 0;
+}
+
+pub fn group3() -> Int
+  intent "同時処理数（256 まで受け付け、257 件目は破棄）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut f = inflight_new(256);
+  let mut i = 0;
+  while i < 256 {
+    if !admit(&mut f) {
+      return 301;
+    }
+    i = i + 1;
+  }
+  if admit(&mut f) {
+    return 302;
+  }
+  release(&mut f);
+  if !admit(&mut f) {
+    return 303;
+  }
+  return 0;
+}
+
+fn key_of(k: Int) -> String
+  intent "番号から ASCII 3 文字の異なる鍵を作る（95 進）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(97 + k % 26);
+  b.push(97 + k / 26 % 26);
+  b.push(97 + k / 676 % 26);
+  b.push(97 + k / 17576 % 26);
+  return b.to_string_utf8().unwrap_or("x");
+}
+
+// 状態表の上限 10,000 件の境界（10,500 の送信元で追い出しが起こり、件数は 10,000 のまま）。
+// 評価器では 2×上限に近づくと極端に遅くなる（Sigil 処理系の評価器の性能の問題。ネイティブ出力では即時）ため、ネイティブ出力でだけ実行する（scripts/check.sh）。
+pub fn table_cap() -> Int
+  intent "状態表の上限 10,000 件の境界を確かめる（ネイティブ出力で実行）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = rate_new(20, sec(), 10000);
+  let mut k = 0;
+  while k < 20500 {
+    let seen = rate_allow(&mut r, &key_of(k), 5 * sec());
+    if k == 9999 && rate_size(&r) != 10000 {
+      return 1;
+    }
+    k = k + 1;
+  }
+  if rate_size(&r) != 10000 {
+    return 2;
+  }
+  return 0;
+}
+
+pub fn group4() -> Int
+  intent "受信レート（1 源あたり 1 秒に 20 件。21 件目は破棄）と、状態表の上限（設定は 10,000 件。追い出しの動作は小さい表で確かめる）"
+  requires none
+  ensures none
+  effects none
+{
+  let c = default_server_config(t0());
+  let mut rate = new_rate(&c);
+  let mut f = inflight_new(256);
+  let host = "198.51.100.7";
+  let req = request_of(48);
+  let mut ok = 0;
+  let mut i = 0;
+  while i < 25 {
+    match handle_datagram(&c, &mut rate, &mut f, &req, &host, 5 * sec(), t0(), t0()) {
+      Some(b) => {
+        ok = ok + 1;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if ok != 20 {
+    return 401;
+  }
+  // 次の窓では再び受け付ける。
+  match handle_datagram(&c, &mut rate, &mut f, &req, &host, 7 * sec(), t0(), t0()) {
+    Some(b) => {}
+    None => {
+      return 402;
+    }
+  }
+  let mut r2 = rate_new(20, sec(), 1000);
+  let mut k = 0;
+  while k < 1100 {
+    let key = key_of(k);
+    let seen = rate_allow(&mut r2, &key, 5 * sec());
+    k = k + 1;
+  }
+  // 窓の境界: 窓の長さちょうどで次の窓になる（上限 2 の源で、同じ時刻に 3 件目は破棄、窓の長さ後は受理）。
+  let mut r3 = rate_new(2, sec(), 100);
+  let h3 = "203.0.113.9";
+  let a1 = rate_allow(&mut r3, &h3, 10 * sec());
+  let a2 = rate_allow(&mut r3, &h3, 10 * sec());
+  let a3 = rate_allow(&mut r3, &h3, 10 * sec() + sec() - 1);
+  let a4 = rate_allow(&mut r3, &h3, 11 * sec());
+  if !a1 || !a2 || a3 || !a4 {
+    return 404;
+  }
+  if rate_size(&r2) != 1000 || c.rate_cap != 10000 || c.rate_limit != 20 {
+    return 403;
+  }
+  return 0;
+}
+
+// 要求を作って送ったことを記録する。now_mono は単調時計。
+fn send(p: &Poll, now_mono: Int, t1_utc: Int) -> (Poll, Bytes, NtpTime)
+  intent "要求を作って送信を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let (wire, t1) = build_request(t1_utc, 9).unwrap_or((Bytes.new(), new_ntp_time(0, 0)));
+  return (record_send(&p, now_mono, &t1), wire, t1);
+}
+
+fn reply_for(wire: &Bytes, rx_utc: Int, tx_utc: Int) -> Bytes
+  intent "標準の設定のサーバーが返す応答"
+  requires none
+  ensures none
+  effects none
+{
+  let c = default_server_config(t0());
+  return answer(&c, &wire, rx_utc, tx_utc).unwrap_or(Bytes.new());
+}
+
+pub fn group5() -> Int
+  intent "ポーリング間隔（64 → 2 倍 → 上限 1024。失敗で 2 倍。有効な応答で 64 に戻る）と送信の間隔"
+  requires none
+  ensures none
+  effects none
+{
+  let mut p = poll_new();
+  let mut now = 100 * sec();
+  if !can_send(&p, now) {
+    return 501;
+  }
+  // 失敗（応答なし）を重ねる: 間隔 64 → 128 → … → 1024（上限）。
+  let mut expect = 64;
+  let mut i = 0;
+  while i < 7 {
+    if p.interval_s != expect {
+      return 502;
+    }
+    let (p2, wire, t1) = send(&p, now, t0() + now);
+    p = p2;
+    // 応答待ちの間は送れない。
+    if can_send(&p, now + 100 * sec()) {
+      return 503;
+    }
+    now = now + 6 * sec();
+    let (p3, act) = on_timeout(&p, now);
+    p = p3;
+    if action_code(&act) != 3 {
+      return 504;
+    }
+    // 間隔（新しい値）より前には送れない。
+    if can_send(&p, now + (p.interval_s - 10) * sec()) {
+      return 505;
+    }
+    now = now + p.interval_s * sec();
+    if !can_send(&p, now) {
+      return 506;
+    }
+    expect = match expect >= 512 {
+      true => 1024,
+      false => expect * 2,
+    };
+    i = i + 1;
+  }
+  if p.interval_s != 1024 {
+    return 507;
+  }
+  // 送信の間隔の境界: 有効な応答のあと、64 秒ちょうどで送れ、1 ナノ秒前は送れない。
+  let (q1, w1, u1) = send(&poll_new(), 200 * sec(), t0());
+  let r1 = reply_for(&w1, t0() + 10000000, t0() + 11000000);
+  let (q2, ok1) = on_reply(&q1, &r1, 200 * sec() + 21000000, t0() + 21000000, 1700000000, sec());
+  if action_code(&ok1) != 1 || can_send(&q2, 264 * sec() - 1) || !can_send(&q2, 264 * sec()) {
+    return 509;
+  }
+  // 有効な応答で 64 秒に戻る。
+  let (p4, wire, t1) = send(&p, now, t0() + now);
+  let resp = reply_for(&wire, t0() + now + 10000000, t0() + now + 11000000);
+  let (p5, act2) = on_reply(&p4, &resp, now + 21000000, t0() + now + 21000000, 1700000000, sec());
+  if action_code(&act2) != 1 || p5.interval_s != 64 {
+    return 508;
+  }
+  return 0;
+}
+
+fn kiss_wire(wire: &Bytes, code: &String) -> Bytes
+  intent "要求に対応する KoD の応答（stratum 0・参照 ID がコード）"
+  requires none
+  ensures none
+  effects none
+{
+  let req = decode_packet(&wire).unwrap_or(new_packet(0, 0, 0, 0, 0, 0, 0, Bytes.new(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0)));
+  let k = new_packet(0, 4, 0, 6, 0 - 20, 0, 0, code.as_bytes(), new_ntp_time(0, 0), req.xmit_ts.clone(), new_ntp_time(0, 0), new_ntp_time(0, 0));
+  return encode_packet(&k).unwrap_or(Bytes.new());
+}
+
+fn kod_case(code: String, want_action: Int, want_status: Int, want_interval: Int, want_level: String) -> Int
+  intent "KoD を 1 件受けたときの動作・状態・間隔・記録の水準を確かめる（0 か失敗の印）"
+  requires none
+  ensures none
+  effects none
+{
+  let p0 = poll_new();
+  let now = 100 * sec();
+  let (p1, wire, t1) = send(&p0, now, t0() + now);
+  let kod = kiss_wire(&wire, &code);
+  let (p2, act) = on_reply(&p1, &kod, now + 1000000, t0() + now + 1000000, 1700000000, sec());
+  if action_code(&act) != want_action {
+    return 1;
+  }
+  if source_status_code(&p2.status) != want_status {
+    return 2;
+  }
+  if p2.interval_s != want_interval {
+    return 3;
+  }
+  if action_level(&act) != want_level {
+    return 4;
+  }
+  return 0;
+}
+
+pub fn group10() -> Int
+  intent "送信の失敗（応答待ちを消し、間隔を 2 倍にする）と、時計の量子化による誤差上限の増加"
+  requires none
+  ensures none
+  effects none
+{
+  let (p1, wire, t1) = send(&poll_new(), 100 * sec(), t0());
+  let (p2, act) = on_send_failed(&p1, 28);
+  if action_code(&act) != 4 || p2.pending.is_some() || p2.interval_s != 128 {
+    return 1001;
+  }
+  if can_send(&p2, 227 * sec()) || !can_send(&p2, 228 * sec()) {
+    return 1002;
+  }
+  let m = measure(&new_sample(t0(), t0() + 5 * sec(), t0() + 5 * sec(), t0() + sec(), 0, 0, 1000), 100 * sec());
+  match m {
+    Ok(v) => {
+      let w = widen_bound(&v, 1000000000);
+      if w.error_bound_ns != v.error_bound_ns + 1000000000 || w.offset_ns != v.offset_ns {
+        return 1003;
+      }
+      if widen_bound(&v, 0 - 5).error_bound_ns != v.error_bound_ns {
+        return 1004;
+      }
+    }
+    Err(e) => {
+      return 1005;
+    }
+  }
+  return 0;
+}
+
+pub fn group11() -> Int
+  intent "受信の UTC は単調時計の経過から作る（同じ秒の内でも、サーバーの処理時間 10 マイクロ秒が往復の経過を超えない）"
+  requires none
+  ensures none
+  effects none
+{
+  if receive_utc_ns(t0(), 0) != t0() + 1000 || receive_utc_ns(t0(), 0 - 5) != t0() + 1000 {
+    return 1101;
+  }
+  if receive_utc_ns(t0(), 250000) != t0() + 250000 {
+    return 1102;
+  }
+  // サーバーの処理が 10 マイクロ秒、往復の経過が 250 マイクロ秒なら、遅延は 240 マイクロ秒で採用される。
+  let t4 = receive_utc_ns(t0(), 250000);
+  match measure(&new_sample(t0(), t0() + 100000, t0() + 110000, t4, 0, 0, 1000), sec()) {
+    Ok(v) => {
+      if v.delay_ns != 240000 {
+        return 1103;
+      }
+    }
+    Err(e) => {
+      return 1104;
+    }
+  }
+  return 0;
+}
+
+pub fn group12() -> Int
+  intent "実機の名乗り（精度 1 秒・root dispersion 1 秒以上）。注入時計の設定は変えない"
+  requires none
+  ensures none
+  effects none
+{
+  let c = default_server_config(t0());
+  if c.precision != 0 - 20 {
+    return 1201;
+  }
+  let h = honest_config(&c);
+  if h.precision != 0 || h.root_dispersion < 65536 || h.root_dispersion != c.root_dispersion + 65536 {
+    return 1202;
+  }
+  // 既に十分大きければ足さない。
+  let mut big = default_server_config(t0());
+  big.root_dispersion = 70000;
+  big.precision = 3;
+  let h2 = honest_config(&big);
+  if h2.root_dispersion != 70000 || h2.precision != 3 {
+    return 1203;
+  }
+  return 0;
+}
+
+pub fn group6() -> Int
+  intent "KoD の扱い（RATE は間隔 2 倍・DENY と RSTR は無効化し ERROR・NTSN は NTS-KE の再実行を要求）"
+  requires none
+  ensures none
+  effects none
+{
+  if kod_case("RATE", 5, 0, 128, "INFO") != 0 {
+    return 601;
+  }
+  if kod_case("DENY", 6, 1, 64, "ERROR") != 0 {
+    return 602;
+  }
+  if kod_case("RSTR", 6, 1, 64, "ERROR") != 0 {
+    return 603;
+  }
+  if kod_case("NTSN", 7, 2, 64, "WARN") != 0 {
+    return 604;
+  }
+  // 無効にした源へは送らない。
+  let p0 = poll_new();
+  let (p1, wire, t1) = send(&p0, 100 * sec(), t0());
+  let (p2, act) = on_reply(&p1, &kiss_wire(&wire, &"DENY"), 101 * sec(), t0(), 1700000000, sec());
+  if can_send(&p2, 100000 * sec()) {
+    return 605;
+  }
+  return 0;
+}
+
+pub fn group7() -> Int
+  intent "要求との対応（1 度だけ・期限内。無関係な応答は状態を変えない）"
+  requires none
+  ensures none
+  effects none
+{
+  let p0 = poll_new();
+  let now = 100 * sec();
+  // 未送信での応答は無視。
+  let stray = reply_for(&request_of(48), t0(), t0());
+  let (pa, a0) = on_reply(&p0, &stray, now, t0(), 1700000000, sec());
+  if action_code(&a0) != 2 {
+    return 701;
+  }
+  let (p1, wire, t1) = send(&p0, now, t0() + now);
+  let resp = reply_for(&wire, t0() + now + 10000000, t0() + now + 11000000);
+  // 別の要求への応答は無視し、応答待ちは残る。
+  let (pb, a1) = on_reply(&p1, &stray, now + 1000000, t0() + now, 1700000000, sec());
+  if action_code(&a1) != 2 || pb.pending.is_none() {
+    return 702;
+  }
+  // 正しい応答は 1 度だけ採用される。
+  let (p2, a2) = on_reply(&pb, &resp, now + 21000000, t0() + now + 21000000, 1700000000, sec());
+  if action_code(&a2) != 1 {
+    return 703;
+  }
+  let (p3, a3) = on_reply(&p2, &resp, now + 22000000, t0() + now + 22000000, 1700000000, sec());
+  if action_code(&a3) != 2 {
+    return 704;
+  }
+  // 期限後の応答は採用しない。
+  let (p4, wire2, t2) = send(&p3, now + 200 * sec(), t0() + now + 200 * sec());
+  let resp2 = reply_for(&wire2, t0() + now + 200 * sec(), t0() + now + 200 * sec());
+  let (p5, a4) = on_reply(&p4, &resp2, now + 205 * sec() + 500000000, t0() + now + 205 * sec() + 500000000, 1700000000, 100 * sec());
+  if action_code(&a4) != 3 {
+    return 705;
+  }
+  return 0;
+}
+
+fn many(n: Int) -> Int
+  intent "同じ測定の n 源の集約の判定の番号"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = set_new();
+  let mut i = 0;
+  while i < n {
+    s = set_add(&s, 1000, 5000000);
+    i = i + 1;
+  }
+  return verdict_code(&decide(&s));
+}
+
+pub fn group8() -> Int
+  intent "時刻源の集約（0 源は源なし・1 源は劣化して採用・2〜8 源は採用・9 源は上限超過・交差が空は矛盾）"
+  requires none
+  ensures none
+  effects none
+{
+  if many(0) != 0 {
+    return 801;
+  }
+  if many(1) != 3 {
+    return 802;
+  }
+  if many(2) != 3 || many(8) != 3 {
+    return 803;
+  }
+  if many(9) != 1 {
+    return 804;
+  }
+  // 1 源は誤差上限に 250 ms を足す。
+  let one = decide(&set_add(&set_new(), 1000, 5000000));
+  match one {
+    Verdict.Combined(o, b, n) => {
+      if b != 255000000 || n != 1 {
+        return 805;
+      }
+    }
+    _ => {
+      return 806;
+    }
+  }
+  // 区間が重ならない 2 源は矛盾。
+  let mut s = set_add(&set_new(), 0, 1000000);
+  s = set_add(&s, 100000000, 1000000);
+  if verdict_code(&decide(&s)) != 2 {
+    return 807;
+  }
+  return 0;
+}
+
+pub fn group9() -> Int
+  intent "途絶えでホールドオーバーになり、誤差上限が経過とともに増える（500 ms を超えたら供給しない）"
+  requires none
+  ensures none
+  effects none
+{
+  let c0 = new_clock();
+  // 同期（誤差上限 20 ms・発振器 100 ppm）。
+  let c1 = apply(&c0, &Event.Measured(t0(), 20000000, Some(100000)), 100 * sec());
+  let c2 = apply(&c1, &Event.Lost, 110 * sec());
+  if sync_state_code(&c2.state) != 2 {
+    return 901;
+  }
+  let b1 = current_bound(&c2, 110 * sec()).unwrap_or(0 - 1);
+  let b2 = current_bound(&c2, 410 * sec()).unwrap_or(0 - 1);
+  if b1 < 20000000 || b2 <= b1 {
+    return 902;
+  }
+  // 15 分を超えたら未同期（供給できない）。
+  let c3 = tick(&c2, 100 * sec() + 901 * sec());
+  if sync_state_code(&c3.state) != 0 {
+    return 903;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 2 段の試験を実行する（0 か最初に落ちた番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  let g3 = group3();
+  if g3 != 0 {
+    return g3;
+  }
+  let g4 = group4();
+  if g4 != 0 {
+    return g4;
+  }
+  let g5 = group5();
+  if g5 != 0 {
+    return g5;
+  }
+  let g6 = group6();
+  if g6 != 0 {
+    return g6;
+  }
+  let g7 = group7();
+  if g7 != 0 {
+    return g7;
+  }
+  let g8 = group8();
+  if g8 != 0 {
+    return g8;
+  }
+  let g9 = group9();
+  if g9 != 0 {
+    return g9;
+  }
+  let g10 = group10();
+  if g10 != 0 {
+    return g10;
+  }
+  let g11 = group11();
+  if g11 != 0 {
+    return g11;
+  }
+  return group12();
+}

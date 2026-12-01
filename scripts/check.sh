@@ -4,7 +4,9 @@
 #   2. 処理系を固定先のコミットで用意する（SIGIL_BIN があればそれを使う。なければ SIGIL_SRC のチェックアウトを検証してビルドする）。
 #   3. 整形（sigil fmt --check）・検査（sigil check）。
 #   4. 固定ベクタが、Python の独立した生成器（tools/gen_vectors.py）の出力と一致すること。
-#   5. 第 1 段の試験を、評価器とネイティブ出力（Linux x86-64 で cc がある場合）の両方で実行し、どちらも 0（全部通った）であること。
+#   5. 第 1 段（hourtest/coretest.sigil）と第 2 段（hourtest/nettest.sigil）の試験を、評価器とネイティブ出力（Linux x86-64 で cc がある場合）の両方で実行し、どちらも 0（全部通った）であること。
+#      第 2 段の状態表 10,000 件の境界（table_cap）は、評価器が遅いのでネイティブ出力だけで実行する。
+#   5b. 第 2 段の相互運用試験（tests/interop.py。独立実装の ntplib 0.4.0 と Python のサーバーを相手に、127.0.0.1 の非特権ポートで双方向に確かめる。python3 と ntplib が要る。CHECK_INTEROP=0 で省く）。
 #   6. 変異試験: 実装を意図的に壊したとき、試験が落ちること（試験の検出力の確認。tools/mutation_check.py）。
 # 使い方: scripts/check.sh   （環境変数: SIGIL_BIN, SIGIL_SRC, CHECK_NATIVE=0 でネイティブを省く, CHECK_MUTATION=0 で変異試験を省く）
 set -euo pipefail
@@ -64,6 +66,7 @@ expect_eq() { # $1=名前 $2=実際 $3=期待
   ok "$1 = $3"
 }
 expect_eq "第 1 段の試験（評価器）" "$(run_eval hourtest/coretest.sigil run)" 0
+expect_eq "第 2 段の試験（評価器）" "$(run_eval hourtest/nettest.sigil run)" 0
 
 NATIVE=${CHECK_NATIVE:-auto}
 if [[ "$NATIVE" == "auto" ]]; then
@@ -73,8 +76,21 @@ if [[ "$NATIVE" == "1" ]]; then
   EXE="$TMP/native_coretest"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/coretest.sigil run -o "$EXE" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "ネイティブ出力のビルド"; }
   expect_eq "第 1 段の試験（ネイティブ）" "$(timeout 600 "$EXE" 2>&1)" 0
+  EXE2="$TMP/native_nettest"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/nettest.sigil run -o "$EXE2" > "$TMP/build2.log" 2>&1) || { cat "$TMP/build2.log" >&2; fail "ネイティブ出力のビルド（第 2 段）"; }
+  expect_eq "第 2 段の試験（ネイティブ）" "$(timeout 600 "$EXE2" 2>&1)" 0
+  EXE3="$TMP/native_tablecap"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/nettest.sigil table_cap -o "$EXE3" > "$TMP/build3.log" 2>&1) || { cat "$TMP/build3.log" >&2; fail "ネイティブ出力のビルド（状態表）"; }
+  expect_eq "状態表 10,000 件の境界（ネイティブ）" "$(timeout 600 "$EXE3" 2>&1)" 0
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
+fi
+
+# 5b. 相互運用試験
+if [[ "${CHECK_INTEROP:-1}" == "1" ]]; then
+  python3 -c "import ntplib" 2> /dev/null || fail "ntplib がない（pip install ntplib==0.4.0。相互運用試験を省くなら CHECK_INTEROP=0）"
+  python3 tests/interop.py "$SIGIL" > "$TMP/interop.log" 2>&1 || { cat "$TMP/interop.log" >&2; fail "相互運用試験（tests/interop.py）"; }
+  tail -n 1 "$TMP/interop.log" | sed 's/^/ok: /'
 fi
 
 # 6. 変異試験

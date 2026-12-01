@@ -159,6 +159,20 @@ pub fn measure(s: &Sample, max_delay_ns: Int) -> Result<Measurement, SampleError
   return Ok(Measurement { offset_ns: offset, delay_ns: delay, error_bound_ns: bound });
 }
 
+// 測定の誤差上限へ、ローカルの時計の量子化（壁時計が秒単位など）による不確かさを足す。extra_ns が負なら足さない。
+pub fn widen_bound(m: &Measurement, extra_ns: Int) -> Measurement
+  intent "測定の誤差上限へ、時計の量子化の不確かさを足す（切り上げ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut add = extra_ns;
+  if add < 0 {
+    add = 0;
+  }
+  return Measurement { offset_ns: m.offset_ns, delay_ns: m.delay_ns, error_bound_ns: m.error_bound_ns + add };
+}
+
 // 測定のあとの経過で増える誤差上限。elapsed_ns（単調時計で数えた経過。0 以上 1 日以下）と発振器の誤差の上限 osc_ppb（10 億分の 1。0 以上 1,000,000 以下）から、
 // bound_ns に elapsed × osc_ppb / 10^9（切り上げ）を足す。
 pub fn aged_bound(bound_ns: Int, elapsed_ns: Int, osc_ppb: Int) -> Result<Int, SampleError>

@@ -1,0 +1,32 @@
+// hourglass-time の NTP クライアント（問い合わせ 1 回。ADR 0074 決定 6 の第 2 段）。
+//
+// 使い方: ntpq <ホスト>（ポートは環境変数 HOURGLASS_NTP_PORT。既定 5123）
+// 戻り値: 有効な応答ならオフセット（ナノ秒。ローカル − 参照）。それ以外は 10^15 + 動作の番号（1 採用以外。失敗（4）は番号 × 100 + 理由の番号）。
+// 実機の壁時計は秒単位なので、オフセットの下は秒の精度になる。
+
+module hourglass.ntpq
+  targets server
+  trust none
+
+use hourglass.ntpclient.Action;
+use hourglass.ntpclient.action_code;
+use hourglass.ntpclient.poll_new;
+use hourglass.ntpnet.ask_once;
+
+pub fn main(args: List<String>) -> Int
+  intent "1 つの時刻源へ問い合わせる"
+  requires none
+  ensures none
+  effects clock, env, net.client, task.spawn, task.suspend
+{
+  let host = args.get(0).map(|v| v.clone()).unwrap_or("127.0.0.1");
+  let port = env.get(&"HOURGLASS_NTP_PORT").unwrap_or("").parse_int().unwrap_or(5123);
+  let p = poll_new();
+  let (p2, act) = ask_once(&p, &host, port, 3000, 1700000000, 1000000000);
+  let code = action_code(&act);
+  return match act {
+    Action.Accepted(m) => m.offset_ns + 0,
+    Action.Failed(why) => 1000000000000000 + code * 100 + why,
+    _ => 1000000000000000 + code,
+  };
+}

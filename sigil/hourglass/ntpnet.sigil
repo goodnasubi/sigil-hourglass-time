@@ -1,0 +1,133 @@
+// UDP の入出力（ADR 0057）。ADR 0074 決定 2・6 の第 2 段: 非特権ポート（既定 5123）で mode 3/4 を扱う。
+// 注意: 標準ライブラリの壁時計は秒単位（`clock.unix_seconds`）なので、実機の応答の時刻は秒の精度になる。試験は注入時計で行う（ntpserver.answer）。
+
+module hourglass.ntpnet
+  targets server
+  trust none
+
+use hourglass.ntpclient.Action;
+use hourglass.ntpclient.Poll;
+use hourglass.ntpclient.action_code;
+use hourglass.ntpclient.build_request;
+use hourglass.ntpclient.on_reply;
+use hourglass.ntpclient.on_timeout;
+use hourglass.ntpclient.poll_copy;
+use hourglass.ntpclient.record_send;
+use hourglass.ntpserver.ServerConfig;
+use hourglass.ntpserver.handle_datagram;
+use hourglass.ntpserver.inflight_new;
+use hourglass.ntpserver.new_rate;
+use hourglass.packet.new_ntp_time;
+
+pub fn bind(c: &ServerConfig) -> Result<UdpSocket, NetError>
+  intent "設定のアドレスとポートで待ち受けを始める"
+  requires none
+  ensures none
+  effects net.server
+{
+  return net.udp_bind(&c.host, c.port);
+}
+
+// 1 件ずつ順に処理するループ。budget 個のデータグラム（破棄・受信上限超過を含む）で戻る（負なら続ける）。
+// 受信上限（c.udp_max）を超えるデータグラムは、全体を読み捨てて次へ進む。処理は 1 件ずつなので、同時に処理中の数は 1 を超えない（上限 256 は関数の部品で確かめる）。
+pub fn serve_loop(sock: &mut UdpSocket, c: &ServerConfig, budget: Int) -> Int
+  intent "mode 3 の要求を受けて mode 4 を返す。budget 個で戻る"
+  requires none
+  ensures none
+  effects clock, net.server, task.suspend
+{
+  let mut rate = new_rate(&c);
+  let mut inflight = inflight_new(c.max_inflight);
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match sock.recv_from(c.udp_max) {
+      Ok((data, host, port)) => {
+        fails = 0;
+        handled = handled + 1;
+        let now = clock.monotonic_nanos().unwrap_or(0);
+        let utc = clock.unix_seconds().unwrap_or(0) * 1000000000;
+        match handle_datagram(&c, &mut rate, &mut inflight, &data, &host, now, utc, utc) {
+          Some(out) => {
+            match sock.send_to(&out, &host, port) {
+              Ok(u) => {}
+              Err(e) => {}
+            }
+          }
+          None => {}
+        }
+      }
+      Err(e) => {
+        match e {
+          UdpReceiveError.DatagramTooLarge => {
+            handled = handled + 1;
+          }
+          UdpReceiveError.Closed => {
+            fails = 1000;
+          }
+          _ => {
+            fails = fails + 1;
+          }
+        }
+      }
+    }
+  }
+  return handled;
+}
+
+// 応答を渡す。要求に対応しない応答（無視）は、この 1 回の問い合わせでは待ち続けず、期限切れとして扱う。
+fn settle(p: &Poll, data: &Bytes, now_mono_ns: Int, utc_ns: Int, pivot_secs: Int, max_delay_ns: Int) -> (Poll, Action)
+  intent "応答を状態機械へ渡し、無視されたら期限切れにする"
+  requires none
+  ensures none
+  effects none
+{
+  let (p2, act) = on_reply(&p, &data, now_mono_ns, utc_ns, pivot_secs, max_delay_ns);
+  if action_code(&act) == 2 {
+    return on_timeout(&p2, now_mono_ns + 5000000000);
+  }
+  return (p2, act);
+}
+
+// 1 つの時刻源へ 1 回問い合わせる（クライアントの入口）。応答が有効なら、測定（オフセット・往復遅延・誤差上限）と、更新後のポーリングの状態を返す。
+// wait_ms は応答を待つ上限（ミリ秒）。応答がなければ期限切れとして扱う。
+pub fn ask_once(p: &Poll, host: &String, port: Int, wait_ms: Int, pivot_secs: Int, max_delay_ns: Int) -> (Poll, Action)
+  intent "UDP で 1 回問い合わせ、応答を状態機械へ渡す"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let now = clock.monotonic_nanos().unwrap_or(0);
+  // 壁時計は秒単位（切り捨て）なので、秒の中央（+0.5 秒）を送信・受信の時刻とする（誤差は ±0.5 秒）。受信側は +1 マイクロ秒で、要求の下位 10 ビットの nonce（約 0.24 マイクロ秒未満）より後にする。
+  let utc = clock.unix_seconds().unwrap_or(0) * 1000000000 + 500000000;
+  let built = build_request(utc, now % 1024);
+  if built.is_none() {
+    return (poll_copy(&p), Action.Failed(27));
+  }
+  let (wire, t1) = built.unwrap_or((Bytes.new(), new_ntp_time(0, 0)));
+  let sent = record_send(&p, now, &t1);
+  match net.udp_open() {
+    Ok(c) => {
+      let mut cl = c;
+      match cl.send_to(&wire, &host, port) {
+        Ok(u) => {}
+        Err(e) => {
+          return (sent, Action.Failed(28));
+        }
+      }
+      let got = task.timeout(wait_ms, || cl.recv_from(1232));
+      let now2 = clock.monotonic_nanos().unwrap_or(0);
+      let utc2 = clock.unix_seconds().unwrap_or(0) * 1000000000 + 500001000;
+      return match got {
+        Some(r) => match r {
+          Ok((data, h, pt)) => settle(&sent, &data, now2, utc2, pivot_secs, max_delay_ns),
+          Err(e) => on_timeout(&sent, now2 + 5000000000),
+        },
+        None => on_timeout(&sent, now2 + 5000000000),
+      };
+    }
+    Err(e) => {
+      return (sent, Action.Failed(29));
+    }
+  }
+}

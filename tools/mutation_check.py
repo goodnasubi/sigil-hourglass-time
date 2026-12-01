@@ -56,6 +56,8 @@ MUTATIONS = [
     ("hourglass/ntpclient.sigil", "Action.Disabled(code) => \"ERROR\",", "Action.Disabled(code) => \"WARN\",", "DENY・RSTR の無効化は ERROR"),
     ("hourglass/ntpclient.sigil", "if now_mono_ns > q.deadline_mono_ns {", "if now_mono_ns > q.deadline_mono_ns + 1000000000 {", "期限後の応答は採用しない"),
     ("hourglass/ntpclient.sigil", "if code == reject_unmatched() {", "if code == reject_bad_time() {", "対応しない応答は無視し、応答待ちを残す"),
+    ("hourglass/ntpclient.sigil", "return (failed_poll(&p), Action.Failed(code));", "return (poll_copy(&p), Action.Failed(code));", "送信の失敗は応答待ちを消して間隔を 2 倍にする"),
+    ("hourglass/sample.sigil", "error_bound_ns: m.error_bound_ns + add };", "error_bound_ns: m.error_bound_ns };", "時計の量子化の不確かさを誤差上限へ足す"),
     ("hourglass/sources.sigil", "if s.count > max_sources() {", "if s.count > max_sources() + 1 {", "源は 8 まで（9 は上限超過）"),
     ("hourglass/sources.sigil", "if s.count == 1 {", "if s.count == 0 {", "1 源は劣化して採用"),
     ("hourglass/sources.sigil", "return 250000000;", "return 0;", "単一源の上乗せ"),
@@ -76,7 +78,7 @@ def main():
             if a not in s:
                 sys.exit("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (f, a))
             open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
-            test = "hourtest/nettest.sigil" if os.path.basename(f) in STAGE2 else "hourtest/coretest.sigil"
+            test = "hourtest/nettest.sigil" if (os.path.basename(f) in STAGE2 or "量子化" in why) else "hourtest/coretest.sigil"
             r = subprocess.run([sigil, "run", "--root", ".", test, "run"], cwd=work, capture_output=True, text=True, timeout=600)
             out = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
             applied += 1

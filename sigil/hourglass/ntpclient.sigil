@@ -439,6 +439,16 @@ fn failed_poll(p: &Poll) -> Poll
   return with(&p, SourceStatus.Active, doubled(p.interval_s), true, p.last_send_mono_ns, None);
 }
 
+// 送信そのものが失敗したとき（ソケットを開けない・送れない）の状態。応答待ちを消し、間隔を 2 倍にする（呼び出し側が期限切れを別に待たなくてよい）。
+pub fn on_send_failed(p: &Poll, code: Int) -> (Poll, Action)
+  intent "送信の失敗を扱う（応答待ちを消し、間隔を 2 倍にする）"
+  requires none
+  ensures none
+  effects none
+{
+  return (failed_poll(&p), Action.Failed(code));
+}
+
 // 応答なしで期限が来たときの状態。応答待ちがなく、期限前なら変えない。
 pub fn on_timeout(p: &Poll, now_mono_ns: Int) -> (Poll, Action)
   intent "応答の期限切れを扱う（間隔を 2 倍にする。上限 1,024 秒）"

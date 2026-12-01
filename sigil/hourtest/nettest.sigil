@@ -12,6 +12,7 @@ use hourglass.ntpclient.action_level;
 use hourglass.ntpclient.build_request;
 use hourglass.ntpclient.can_send;
 use hourglass.ntpclient.on_reply;
+use hourglass.ntpclient.on_send_failed;
 use hourglass.ntpclient.on_timeout;
 use hourglass.ntpclient.poll_new;
 use hourglass.ntpclient.record_send;
@@ -33,6 +34,9 @@ use hourglass.packet.with_fields;
 use hourglass.ratelimit.rate_allow;
 use hourglass.ratelimit.rate_new;
 use hourglass.ratelimit.rate_size;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.sample.widen_bound;
 use hourglass.sources.Verdict;
 use hourglass.sources.decide;
 use hourglass.sources.set_add;
@@ -390,6 +394,38 @@ fn kod_case(code: String, want_action: Int, want_status: Int, want_interval: Int
   return 0;
 }
 
+pub fn group10() -> Int
+  intent "送信の失敗（応答待ちを消し、間隔を 2 倍にする）と、時計の量子化による誤差上限の増加"
+  requires none
+  ensures none
+  effects none
+{
+  let (p1, wire, t1) = send(&poll_new(), 100 * sec(), t0());
+  let (p2, act) = on_send_failed(&p1, 28);
+  if action_code(&act) != 4 || p2.pending.is_some() || p2.interval_s != 128 {
+    return 1001;
+  }
+  if can_send(&p2, 227 * sec()) || !can_send(&p2, 228 * sec()) {
+    return 1002;
+  }
+  let m = measure(&new_sample(t0(), t0() + 5 * sec(), t0() + 5 * sec(), t0() + sec(), 0, 0, 1000), 100 * sec());
+  match m {
+    Ok(v) => {
+      let w = widen_bound(&v, 1000000000);
+      if w.error_bound_ns != v.error_bound_ns + 1000000000 || w.offset_ns != v.offset_ns {
+        return 1003;
+      }
+      if widen_bound(&v, 0 - 5).error_bound_ns != v.error_bound_ns {
+        return 1004;
+      }
+    }
+    Err(e) => {
+      return 1005;
+    }
+  }
+  return 0;
+}
+
 pub fn group6() -> Int
   intent "KoD の扱い（RATE は間隔 2 倍・DENY と RSTR は無効化し ERROR・NTSN は NTS-KE の再実行を要求）"
   requires none
@@ -576,5 +612,9 @@ pub fn run() -> Int
   if g8 != 0 {
     return g8;
   }
-  return group9();
+  let g9 = group9();
+  if g9 != 0 {
+    return g9;
+  }
+  return group10();
 }

@@ -9,7 +9,9 @@ use hourglass.ntpclient.Action;
 use hourglass.ntpclient.Poll;
 use hourglass.ntpclient.action_code;
 use hourglass.ntpclient.build_request;
+use hourglass.ntpclient.can_send;
 use hourglass.ntpclient.on_reply;
+use hourglass.ntpclient.on_send_failed;
 use hourglass.ntpclient.on_timeout;
 use hourglass.ntpclient.poll_copy;
 use hourglass.ntpclient.record_send;
@@ -18,6 +20,7 @@ use hourglass.ntpserver.handle_datagram;
 use hourglass.ntpserver.inflight_new;
 use hourglass.ntpserver.new_rate;
 use hourglass.packet.new_ntp_time;
+use hourglass.sample.widen_bound;
 
 pub fn bind(c: &ServerConfig) -> Result<UdpSocket, NetError>
   intent "設定のアドレスとポートで待ち受けを始める"
@@ -86,7 +89,16 @@ fn settle(p: &Poll, data: &Bytes, now_mono_ns: Int, utc_ns: Int, pivot_secs: Int
   if action_code(&act) == 2 {
     return on_timeout(&p2, now_mono_ns + 5000000000);
   }
-  return (p2, act);
+  // 壁時計が秒単位（切り捨て）なので、送信・受信の時刻はそれぞれ最大 0.5 秒ずれうる。誤差上限へ 1 秒を足す。
+  return match act {
+    Action.Accepted(m) => (p2, Action.Accepted(widen_bound(&m, 1000000000))),
+    Action.Ignored => (p2, Action.Ignored),
+    Action.Expired => (p2, Action.Expired),
+    Action.Failed(c) => (p2, Action.Failed(c)),
+    Action.BackedOff => (p2, Action.BackedOff),
+    Action.Disabled(k) => (p2, Action.Disabled(k)),
+    Action.RequestNtsKe => (p2, Action.RequestNtsKe),
+  };
 }
 
 // 1 つの時刻源へ 1 回問い合わせる（クライアントの入口）。応答が有効なら、測定（オフセット・往復遅延・誤差上限）と、更新後のポーリングの状態を返す。
@@ -100,6 +112,10 @@ pub fn ask_once(p: &Poll, host: &String, port: Int, wait_ms: Int, pivot_secs: In
   let now = clock.monotonic_nanos().unwrap_or(0);
   // 壁時計は秒単位（切り捨て）なので、秒の中央（+0.5 秒）を送信・受信の時刻とする（誤差は ±0.5 秒）。受信側は +1 マイクロ秒で、要求の下位 10 ビットの nonce（約 0.24 マイクロ秒未満）より後にする。
   let utc = clock.unix_seconds().unwrap_or(0) * 1000000000 + 500000000;
+  // 送ってよいときだけ送る（無効・応答待ち・間隔の前は、送らずに状態をそのまま返す）。
+  if !can_send(&p, now) {
+    return (poll_copy(&p), Action.Ignored);
+  }
   let built = build_request(utc, now % 1024);
   if built.is_none() {
     return (poll_copy(&p), Action.Failed(27));
@@ -112,7 +128,7 @@ pub fn ask_once(p: &Poll, host: &String, port: Int, wait_ms: Int, pivot_secs: In
       match cl.send_to(&wire, &host, port) {
         Ok(u) => {}
         Err(e) => {
-          return (sent, Action.Failed(28));
+          return on_send_failed(&sent, 28);
         }
       }
       let got = task.timeout(wait_ms, || cl.recv_from(1232));
@@ -127,7 +143,7 @@ pub fn ask_once(p: &Poll, host: &String, port: Int, wait_ms: Int, pivot_secs: In
       };
     }
     Err(e) => {
-      return (sent, Action.Failed(29));
+      return on_send_failed(&sent, 29);
     }
   }
 }

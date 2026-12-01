@@ -1,0 +1,194 @@
+// 標本からのオフセット・往復遅延・誤差上限の計算（ADR 0074 決定 2・4、第 1 段）。入出力を持たない純粋な核。
+// 時刻はすべて Unix 時刻のナノ秒（Int。0 以上 2100-01-01 以下）。符号は決定 2 のとおり「ローカル − 基準」（ローカルが先なら正）で、
+// RFC 5905 の θ（基準 − ローカル）とは符号が逆になる。
+//   T1: クライアント送信、T2: サーバー受信、T3: サーバー送信、T4: クライアント受信
+//   往復遅延 = (T4 − T1) − (T3 − T2)
+//   オフセット = ((T1 − T2) + (T4 − T3)) / 2（0 に向かって切り捨て）
+//   誤差上限 = 参照の root dispersion + (参照の root delay + 往復遅延) / 2（切り上げ）+ 観測の精度
+// 往復の半分を非対称性の上限に採れるのは、片道の遅延が非負で測定が有効なとき（T4 ≥ T1・T3 ≥ T2・往復遅延 ≥ 0）に限る。
+
+module hourglass.sample
+  targets server
+  trust none
+
+pub struct Sample {
+  t1: Int,
+  t2: Int,
+  t3: Int,
+  t4: Int,
+  root_delay_ns: Int,
+  root_dispersion_ns: Int,
+  precision_ns: Int,
+}
+
+pub fn new_sample(t1: Int, t2: Int, t3: Int, t4: Int, root_delay_ns: Int, root_dispersion_ns: Int, precision_ns: Int) -> Sample
+  intent "標本を作る（検査は measure で行う）"
+  requires none
+  ensures none
+  effects none
+{
+  return Sample { t1: t1, t2: t2, t3: t3, t4: t4, root_delay_ns: root_delay_ns, root_dispersion_ns: root_dispersion_ns, precision_ns: precision_ns };
+}
+
+pub struct Measurement {
+  offset_ns: Int,
+  delay_ns: Int,
+  error_bound_ns: Int,
+}
+
+pub enum SampleError {
+  // 時刻が 0 以上 2100-01-01 以下でない、または参照の品質の値が範囲外（負・大きすぎる・精度が 1 ナノ秒未満）。
+  OutOfRange,
+  // T4 < T1、T3 < T2、または往復遅延が負（片道の遅延が負になりうる標本）。
+  NegativeDelay,
+  // 往復遅延が許容の上限を超える。
+  DelayTooLarge,
+  // 経過時間・発振器の誤差が範囲外。
+  BadAging,
+}
+
+pub fn sample_error_code(e: &SampleError) -> Int
+  intent "失敗の種類ごとに固有の番号を返す"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match e {
+    SampleError.OutOfRange => 1,
+    SampleError.NegativeDelay => 2,
+    SampleError.DelayTooLarge => 3,
+    SampleError.BadAging => 4,
+  };
+}
+
+// 扱う UTC の上限（ナノ秒。2100-01-01）。
+pub fn max_utc_ns() -> Int
+  intent "扱う UTC の上限（ナノ秒）"
+  requires none
+  ensures result == 4102444800000000000
+  effects none
+{
+  return 4102444800000000000;
+}
+
+// 参照の品質（root delay・root dispersion）の上限（ナノ秒。約 11.5 日）。これを超える値は不正な参照として退ける。
+pub fn max_quality_ns() -> Int
+  intent "参照の品質の値の上限（ナノ秒）"
+  requires none
+  ensures result == 1000000000000000
+  effects none
+{
+  return 1000000000000000;
+}
+
+// NTP の短い形式（16.16 固定小数点の秒）をナノ秒にする（切り上げ。誤差を小さく見積もらない）。
+pub fn short_to_ns(v: Int) -> Result<Int, SampleError>
+  intent "NTP の短い形式（16.16）をナノ秒にする（切り上げ）"
+  requires none
+  ensures none
+  effects none
+{
+  if v < 0 || v > 4294967295 {
+    return Err(SampleError.OutOfRange);
+  }
+  // ns = ceil(v * 10^9 / 2^16) = ceil(v * 1953125 / 128)
+  return Ok((v * 1953125 + 127) / 128);
+}
+
+// NTP の精度（2 のべき乗の秒の指数。-64 以上 0 以下）をナノ秒にする（切り上げ。最小は 1）。
+pub fn precision_to_ns(p: Int) -> Result<Int, SampleError>
+  intent "NTP の精度の指数をナノ秒にする（切り上げ。1 以上）"
+  requires none
+  ensures none
+  effects none
+{
+  if p > 0 || p < -64 {
+    return Err(SampleError.OutOfRange);
+  }
+  let k = 0 - p;
+  if k >= 30 {
+    return Ok(1);
+  }
+  let mut pow = 1;
+  let mut i = 0;
+  while i < k {
+    pow = pow * 2;
+    i = i + 1;
+  }
+  return Ok((1000000000 + pow - 1) / pow);
+}
+
+fn in_utc(t: Int) -> Bool
+  intent "扱う UTC の範囲内か"
+  requires none
+  ensures none
+  effects none
+{
+  return t >= 0 && t <= 4102444800000000000;
+}
+
+// 標本を検査して、オフセット・往復遅延・誤差上限を求める。max_delay_ns は許容する往復遅延の上限。
+pub fn measure(s: &Sample, max_delay_ns: Int) -> Result<Measurement, SampleError>
+  intent "標本を検査して、オフセット・往復遅延・誤差上限を求める"
+  requires none
+  ensures none
+  effects none
+{
+  if !in_utc(s.t1) || !in_utc(s.t2) || !in_utc(s.t3) || !in_utc(s.t4) {
+    return Err(SampleError.OutOfRange);
+  }
+  if s.root_delay_ns < 0 || s.root_delay_ns > 1000000000000000 || s.root_dispersion_ns < 0 || s.root_dispersion_ns > 1000000000000000 || s.precision_ns < 1 || s.precision_ns > 1000000000000000 {
+    return Err(SampleError.OutOfRange);
+  }
+  if s.t4 < s.t1 || s.t3 < s.t2 {
+    return Err(SampleError.NegativeDelay);
+  }
+  let delay = s.t4 - s.t1 - (s.t3 - s.t2);
+  if delay < 0 {
+    return Err(SampleError.NegativeDelay);
+  }
+  if delay > max_delay_ns {
+    return Err(SampleError.DelayTooLarge);
+  }
+  let sum = s.t1 - s.t2 + (s.t4 - s.t3);
+  let mut offset = sum / 2;
+  if sum < 0 {
+    offset = 0 - (0 - sum) / 2;
+  }
+  let bound = s.root_dispersion_ns + (s.root_delay_ns + delay + 1) / 2 + s.precision_ns;
+  return Ok(Measurement { offset_ns: offset, delay_ns: delay, error_bound_ns: bound });
+}
+
+// 測定のあとの経過で増える誤差上限。elapsed_ns（単調時計で数えた経過。0 以上 1 日以下）と発振器の誤差の上限 osc_ppb（10 億分の 1。0 以上 1,000,000 以下）から、
+// bound_ns に elapsed × osc_ppb / 10^9（切り上げ）を足す。
+pub fn aged_bound(bound_ns: Int, elapsed_ns: Int, osc_ppb: Int) -> Result<Int, SampleError>
+  intent "測定後の経過と発振器の誤差の上限から、誤差上限を増やす（切り上げ）"
+  requires none
+  ensures none
+  effects none
+{
+  if bound_ns < 0 || bound_ns > 1000000000000000 {
+    return Err(SampleError.OutOfRange);
+  }
+  if elapsed_ns < 0 || elapsed_ns > 86400000000000 || osc_ppb < 0 || osc_ppb > 1000000 {
+    return Err(SampleError.BadAging);
+  }
+  let whole = elapsed_ns / 1000000000;
+  let rest = elapsed_ns % 1000000000;
+  let growth = whole * osc_ppb + (rest * osc_ppb + 999999999) / 1000000000;
+  return Ok(bound_ns + growth);
+}
+
+// 基準に合わせた推定 UTC（ローカルの時刻 − オフセット）。
+pub fn corrected_utc(local_ns: Int, offset_ns: Int) -> Result<Int, SampleError>
+  intent "ローカルの時刻とオフセットから、基準に合わせた推定 UTC を求める"
+  requires none
+  ensures none
+  effects none
+{
+  let t = local_ns - offset_ns;
+  if !in_utc(local_ns) || t < 0 || t > 4102444800000000000 {
+    return Err(SampleError.OutOfRange);
+  }
+  return Ok(t);
+}

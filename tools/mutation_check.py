@@ -58,6 +58,7 @@ MUTATIONS = [
     ("hourglass/ntpclient.sigil", "if code == reject_unmatched() {", "if code == reject_bad_time() {", "対応しない応答は無視し、応答待ちを残す"),
     ("hourglass/ntpclient.sigil", "return (failed_poll(&p), Action.Failed(code));", "return (poll_copy(&p), Action.Failed(code));", "送信の失敗は応答待ちを消して間隔を 2 倍にする"),
     ("hourglass/sample.sigil", "error_bound_ns: m.error_bound_ns + add };", "error_bound_ns: m.error_bound_ns };", "時計の量子化の不確かさを誤差上限へ足す"),
+    ("hourglass/ntpclient.sigil", "return t1_utc_ns + e;", "return t1_utc_ns + 1000;", "受信の時刻は単調時計の経過から作る"),
     ("hourglass/sources.sigil", "if s.count > max_sources() {", "if s.count > max_sources() + 1 {", "源は 8 まで（9 は上限超過）"),
     ("hourglass/sources.sigil", "if s.count == 1 {", "if s.count == 0 {", "1 源は劣化して採用"),
     ("hourglass/sources.sigil", "return 250000000;", "return 0;", "単一源の上乗せ"),

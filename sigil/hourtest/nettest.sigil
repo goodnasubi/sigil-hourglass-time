@@ -15,6 +15,7 @@ use hourglass.ntpclient.on_reply;
 use hourglass.ntpclient.on_send_failed;
 use hourglass.ntpclient.on_timeout;
 use hourglass.ntpclient.poll_new;
+use hourglass.ntpclient.receive_utc_ns;
 use hourglass.ntpclient.record_send;
 use hourglass.ntpclient.source_status_code;
 use hourglass.ntpserver.admit;
@@ -426,6 +427,33 @@ pub fn group10() -> Int
   return 0;
 }
 
+pub fn group11() -> Int
+  intent "受信の UTC は単調時計の経過から作る（同じ秒の内でも、サーバーの処理時間 10 マイクロ秒が往復の経過を超えない）"
+  requires none
+  ensures none
+  effects none
+{
+  if receive_utc_ns(t0(), 0) != t0() + 1000 || receive_utc_ns(t0(), 0 - 5) != t0() + 1000 {
+    return 1101;
+  }
+  if receive_utc_ns(t0(), 250000) != t0() + 250000 {
+    return 1102;
+  }
+  // サーバーの処理が 10 マイクロ秒、往復の経過が 250 マイクロ秒なら、遅延は 240 マイクロ秒で採用される。
+  let t4 = receive_utc_ns(t0(), 250000);
+  match measure(&new_sample(t0(), t0() + 100000, t0() + 110000, t4, 0, 0, 1000), sec()) {
+    Ok(v) => {
+      if v.delay_ns != 240000 {
+        return 1103;
+      }
+    }
+    Err(e) => {
+      return 1104;
+    }
+  }
+  return 0;
+}
+
 pub fn group6() -> Int
   intent "KoD の扱い（RATE は間隔 2 倍・DENY と RSTR は無効化し ERROR・NTSN は NTS-KE の再実行を要求）"
   requires none
@@ -616,5 +644,9 @@ pub fn run() -> Int
   if g9 != 0 {
     return g9;
   }
-  return group10();
+  let g10 = group10();
+  if g10 != 0 {
+    return g10;
+  }
+  return group11();
 }

@@ -235,6 +235,21 @@ pub fn evaluate_response(data: &Bytes, t1: &NtpTime, t4_utc_ns: Int, pivot_secs:
   };
 }
 
+// 受信の UTC（T4）を、送信の UTC（T1）に単調時計の経過を足して作る。壁時計が粗くても往復の遅延が保たれる。
+// 下限は T1 の nonce（下位 10 ビット、約 0.24 マイクロ秒未満）より後になる 1 マイクロ秒。経過が負なら 0 とみなす。
+pub fn receive_utc_ns(t1_utc_ns: Int, elapsed_ns: Int) -> Int
+  intent "送信の UTC に単調時計の経過を足して受信の UTC を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut e = elapsed_ns;
+  if e < 1000 {
+    e = 1000;
+  }
+  return t1_utc_ns + e;
+}
+
 // ---- 時刻源ごとのポーリングの状態機械 ----
 
 pub enum SourceStatus {

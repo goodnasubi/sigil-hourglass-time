@@ -14,6 +14,7 @@ use hourglass.ntpclient.on_reply;
 use hourglass.ntpclient.on_send_failed;
 use hourglass.ntpclient.on_timeout;
 use hourglass.ntpclient.poll_copy;
+use hourglass.ntpclient.receive_utc_ns;
 use hourglass.ntpclient.record_send;
 use hourglass.ntpserver.ServerConfig;
 use hourglass.ntpserver.handle_datagram;
@@ -133,7 +134,8 @@ pub fn ask_once(p: &Poll, host: &String, port: Int, wait_ms: Int, pivot_secs: In
       }
       let got = task.timeout(wait_ms, || cl.recv_from(1232));
       let now2 = clock.monotonic_nanos().unwrap_or(0);
-      let utc2 = clock.unix_seconds().unwrap_or(0) * 1000000000 + 500001000;
+      // 受信の時刻は、壁時計ではなく単調時計の経過で作る（同じ秒の内でも、往復の経過が保たれる）。
+      let utc2 = receive_utc_ns(utc, now2 - now);
       return match got {
         Some(r) => match r {
           Ok((data, h, pt)) => settle(&sent, &data, now2, utc2, pivot_secs, max_delay_ns),

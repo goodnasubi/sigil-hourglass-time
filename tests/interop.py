@@ -136,7 +136,7 @@ class PyServer(threading.Thread):
                 pkt = struct.pack("!BBBb", (0 << 6) | (4 << 3) | 4, 0, 6, -20) + b"\0" * 8 + code + b"\0" * 8 + xmit + b"\0" * 16
             else:
                 orig = xmit if self.behavior != "wrong_orig" else b"\x01" * 8
-                pkt = struct.pack("!BBBb", (0 << 6) | (4 << 3) | 4, 2, 6, -20) + struct.pack("!II", 0, 0x10) + b"GPS\0" + self.ts(now) + orig + self.ts(now) + self.ts(now)
+                pkt = struct.pack("!BBBb", (0 << 6) | (4 << 3) | 4, 2, 6, -20) + struct.pack("!II", 0, 0x10) + b"GPS\0" + self.ts(now - 0.00001) + orig + self.ts(now - 0.00001) + self.ts(now)
             self.sock.sendto(pkt, addr)
 
 

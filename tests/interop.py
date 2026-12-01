@@ -58,6 +58,7 @@ def part_a():
         check("A1 mode 4・stratum 2・LI 0", r.mode == 4 and r.stratum == 2 and r.leap == 0)
         check("A2 参照 ID は LOCL", r.ref_id == int.from_bytes(b"LOCL", "big"))
         check("A3 オフセットが 2 秒以内", abs(r.offset) < 2.0)
+        check("A3b 秒単位の時計なので、精度 1 秒・root dispersion 1 秒以上を名乗る（precision %s, disp %.3f）" % (r.precision, r.root_dispersion), r.precision >= 0 and r.root_dispersion >= 1.0)
         # 短い・長い入力は応答しない。
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(0.7)

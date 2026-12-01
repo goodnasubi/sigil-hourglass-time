@@ -23,6 +23,24 @@ use hourglass.ntpserver.new_rate;
 use hourglass.packet.new_ntp_time;
 use hourglass.sample.widen_bound;
 
+// 実機の壁時計は秒単位（切り捨て）なので、応答の時刻は最大 1 秒ずれうる。名乗る精度を 1 秒（指数 0）、root dispersion を 1 秒以上にする
+// （既定の値より小さくはしない）。注入時計の試験（ntpserver.answer）はこの調整を通さない。
+pub fn honest_config(c: &ServerConfig) -> ServerConfig
+  intent "秒単位の壁時計に合わせて、名乗る精度と root dispersion を広げた設定を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut d = c.clone();
+  if d.precision < 0 {
+    d.precision = 0;
+  }
+  if d.root_dispersion < 65536 {
+    d.root_dispersion = d.root_dispersion + 65536;
+  }
+  return d;
+}
+
 pub fn bind(c: &ServerConfig) -> Result<UdpSocket, NetError>
   intent "設定のアドレスとポートで待ち受けを始める"
   requires none
@@ -34,12 +52,13 @@ pub fn bind(c: &ServerConfig) -> Result<UdpSocket, NetError>
 
 // 1 件ずつ順に処理するループ。budget 個のデータグラム（破棄・受信上限超過を含む）で戻る（負なら続ける）。
 // 受信上限（c.udp_max）を超えるデータグラムは、全体を読み捨てて次へ進む。処理は 1 件ずつなので、同時に処理中の数は 1 を超えない（上限 256 は関数の部品で確かめる）。
-pub fn serve_loop(sock: &mut UdpSocket, c: &ServerConfig, budget: Int) -> Int
+pub fn serve_loop(sock: &mut UdpSocket, cfg: &ServerConfig, budget: Int) -> Int
   intent "mode 3 の要求を受けて mode 4 を返す。budget 個で戻る"
   requires none
   ensures none
   effects clock, net.server, task.suspend
 {
+  let c = honest_config(&cfg);
   let mut rate = new_rate(&c);
   let mut inflight = inflight_new(c.max_inflight);
   let mut handled = 0;

@@ -18,6 +18,7 @@ use hourglass.ntpclient.poll_new;
 use hourglass.ntpclient.receive_utc_ns;
 use hourglass.ntpclient.record_send;
 use hourglass.ntpclient.source_status_code;
+use hourglass.ntpnet.honest_config;
 use hourglass.ntpserver.admit;
 use hourglass.ntpserver.answer;
 use hourglass.ntpserver.default_server_config;
@@ -454,6 +455,31 @@ pub fn group11() -> Int
   return 0;
 }
 
+pub fn group12() -> Int
+  intent "実機の名乗り（精度 1 秒・root dispersion 1 秒以上）。注入時計の設定は変えない"
+  requires none
+  ensures none
+  effects none
+{
+  let c = default_server_config(t0());
+  if c.precision != 0 - 20 {
+    return 1201;
+  }
+  let h = honest_config(&c);
+  if h.precision != 0 || h.root_dispersion < 65536 || h.root_dispersion != c.root_dispersion + 65536 {
+    return 1202;
+  }
+  // 既に十分大きければ足さない。
+  let mut big = default_server_config(t0());
+  big.root_dispersion = 70000;
+  big.precision = 3;
+  let h2 = honest_config(&big);
+  if h2.root_dispersion != 70000 || h2.precision != 3 {
+    return 1203;
+  }
+  return 0;
+}
+
 pub fn group6() -> Int
   intent "KoD の扱い（RATE は間隔 2 倍・DENY と RSTR は無効化し ERROR・NTSN は NTS-KE の再実行を要求）"
   requires none
@@ -648,5 +674,9 @@ pub fn run() -> Int
   if g10 != 0 {
     return g10;
   }
-  return group11();
+  let g11 = group11();
+  if g11 != 0 {
+    return g11;
+  }
+  return group12();
 }

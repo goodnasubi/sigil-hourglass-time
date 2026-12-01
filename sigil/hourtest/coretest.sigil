@@ -263,6 +263,24 @@ fn aux_group() -> Int
   if enc_code(&with_fields(ok.clone(), single_field(12), None)) != 0 {
     return 18;
   }
+  // 符号化した結果を復号し直しても、拡張フィールドと MAC の区別が変わらない。復号で MAC とみなされる末尾（拡張フィールドの長さが 20・24）は作らない。
+  if enc_code(&with_fields(ok.clone(), single_field(16), None)) != 7 || enc_code(&with_fields(ok.clone(), single_field(20), None)) != 7 {
+    return 24;
+  }
+  if enc_code(&with_fields(ok.clone(), single_field(24), None)) != 0 || enc_code(&with_fields(ok.clone(), single_field(28), None)) != 0 {
+    return 25;
+  }
+  if roundtrip_shape(&with_fields(ok.clone(), single_field(12), None)) != 10 || roundtrip_shape(&with_fields(ok.clone(), single_field(12), Some(zeros(20)))) != 11 || roundtrip_shape(&with_fields(ok.clone(), single_field(16), Some(zeros(24)))) != 11 {
+    return 26;
+  }
+  if roundtrip_shape(&with_fields(ok.clone(), List.new(), Some(zeros(24)))) != 1 || roundtrip_shape(&with_fields(ok.clone(), List.new(), None)) != 0 {
+    return 27;
+  }
+  let mut two = single_field(12);
+  two.push(new_ext_field(516, zeros(24)));
+  if roundtrip_shape(&with_fields(ok.clone(), two, None)) != 20 {
+    return 28;
+  }
   if enc_code(&with_fields(ok.clone(), single_field(1188), None)) != 2 {
     return 19;
   }
@@ -279,6 +297,22 @@ fn aux_group() -> Int
     return 23;
   }
   return 0;
+}
+
+// 符号化して復号し直した形: 拡張フィールドの数 × 10 + MAC の有無（なければ 0・あれば 1）。符号化か復号に失敗したら -1。
+fn roundtrip_shape(p: &Packet) -> Int
+  intent "符号化して復号し直したときの、拡張フィールドの数と MAC の有無"
+  requires none
+  ensures none
+  effects none
+{
+  return match encode_packet(&p) {
+    Ok(b) => match decode_packet(&b) {
+      Ok(q) => q.fields.len() * 10 + flag(q.mac.is_some()),
+      Err(e) => 0 - 1,
+    },
+    Err(e) => 0 - 1,
+  };
 }
 
 fn zeros(n: Int) -> Bytes

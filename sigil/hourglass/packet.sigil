@@ -302,6 +302,22 @@ pub fn encode_packet(p: &Packet) -> Result<Bytes, PacketError>
   put_ts(&mut out, &p.orig_ts);
   put_ts(&mut out, &p.recv_ts);
   put_ts(&mut out, &p.xmit_ts);
+  // 復号は、残りがちょうど 20・24 バイトの位置を MAC とみなす（RFC 7822）。MAC のない最後の拡張フィールドの長さが 20・24 だと、
+  // 符号化した結果が復号で MAC に変わってしまうので、そのようなパケットは作らない（各拡張フィールドの位置の「残り」で判定する）。
+  let mut remaining = match p.mac.clone() {
+    Some(m) => m.byte_len(),
+    None => 0,
+  };
+  let mut k = 0;
+  while k < p.fields.len() {
+    match p.fields.get(k) {
+      Some(f) => {
+        remaining = remaining + f.body.byte_len() + 4;
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
   let mut i = 0;
   while i < p.fields.len() {
     match p.fields.get(i) {
@@ -310,6 +326,10 @@ pub fn encode_packet(p: &Packet) -> Result<Bytes, PacketError>
         if !in_range(f.ftype, 0, 65535) || len < 16 || len % 4 != 0 {
           return Err(PacketError.BadExtension);
         }
+        if remaining == 20 || remaining == 24 {
+          return Err(PacketError.BadExtension);
+        }
+        remaining = remaining - len;
         out.push_u16_be(f.ftype);
         out.push_u16_be(len);
         out.extend(&f.body);

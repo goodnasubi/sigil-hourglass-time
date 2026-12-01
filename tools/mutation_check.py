@@ -24,6 +24,7 @@ MUTATIONS = [
     ("hourglass/packet.sigil", "if n % 4 != 0 {", "if false {", "長さが 4 の倍数でない破棄"),
     ("hourglass/packet.sigil", "if mode != 3 && mode != 4 {", "if mode != 3 {", "mode 3・4 以外の破棄"),
     ("hourglass/packet.sigil", "  if vn != 4 {", "  if vn > 4 {", "VN が 4 でないものの破棄"),
+    ("hourglass/packet.sigil", "if remaining == 20 || remaining == 24 {", "if false {", "復号で MAC に変わる拡張フィールドの末尾は作らない"),
     ("hourglass/packet.sigil", "if p.mode != 4 || p.stratum != 0 {", "if p.mode != 4 || p.stratum != 1 {", "KoD の判定"),
     ("hourglass/state.sigil", "if elapsed > 900000000000 {", "if elapsed >= 900000000000 {", "ホールドオーバー 15 分の境界"),
     ("hourglass/state.sigil", "if b > 500000000 {", "if b >= 500000000 {", "ホールドオーバー中の 500 ms の境界"),

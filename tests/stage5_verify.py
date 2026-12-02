@@ -265,7 +265,10 @@ def prepare_bins(tmpdir):
         subprocess.run([SIGIL, "build", "--root", ".", "hourglass/ntsked.sigil", "main", "-o", ntsked], cwd=SIGIL_ROOT, check=True)
         subprocess.run([SIGIL, "build", "--root", ".", "hourglass/ntsd.sigil", "main", "-o", ntsd], cwd=SIGIL_ROOT, check=True)
         return [ntsked, "[]"], [ntsd, "[]"]
-    return [SIGIL, "run", "--root", ".", "hourglass/ntsked.sigil", "main", "[]"], [SIGIL, "run", "--root", ".", "hourglass/ntsd.sigil", "main", "[]"]
+    return (
+        [SIGIL, "run", "--root", SIGIL_ROOT, os.path.join(SIGIL_ROOT, "hourglass", "ntsked.sigil"), "main", "[]"],
+        [SIGIL, "run", "--root", SIGIL_ROOT, os.path.join(SIGIL_ROOT, "hourglass", "ntsd.sigil"), "main", "[]"],
+    )
 
 
 def write_secret_files(tmpdir, pki, ckey_text):
@@ -303,7 +306,7 @@ def test_p2_3_slow_conn(tmpdir, pki, ntsked_cmd):
         "HOURGLASS_NTSKE_RATE_PER_SEC": "20",
         "HOURGLASS_NTSKE_BUDGET": "4",
     })
-    p = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         wait_tcp(port)
         # 1. Slowloris: 1 バイトだけ送って黙る → 約 2 秒で切断されること
@@ -362,7 +365,7 @@ def test_p2_3_rate_limit(tmpdir, pki, ntsked_cmd):
         "HOURGLASS_NTSKE_RATE_PER_SEC": "5",
         "HOURGLASS_NTSKE_BUDGET": "20",
     })
-    p = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         wait_tcp(port)
         # wait_tcp が 1 接続を消費しているので、1.1 秒待って新しい 1 秒窓から開始する
@@ -415,7 +418,7 @@ def test_p2_3_default_load(tmpdir, pki, ntsked_cmd):
         "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_p,
         "HOURGLASS_NTSKE_BUDGET": "30",
     })
-    p = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         wait_tcp(port)
         time.sleep(1.1)
@@ -490,8 +493,8 @@ def test_p2_8_fd_passing(tmpdir, pki, ntsked_cmd, ntsd_cmd):
         "HOURGLASS_NTS_COOKIE_KEY_FILE": f"/dev/fd/{r_ck_ntp}",
         "HOURGLASS_NTS_COOKIE_KEY_RELOAD_S": "0",
     })
-    p_ke = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env_ke, pass_fds=(r_key, r_ck_ke), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    p_ntp = subprocess.Popen(ntsd_cmd, cwd=ROOT, env=env_ntp, pass_fds=(r_ck_ntp,), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p_ke = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env_ke, pass_fds=(r_key, r_ck_ke), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p_ntp = subprocess.Popen(ntsd_cmd, cwd=SIGIL_ROOT, env=env_ntp, pass_fds=(r_ck_ntp,), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     os.close(r_key)
     os.close(r_ck_ke)
     os.close(r_ck_ntp)
@@ -533,8 +536,8 @@ def test_p2_8_live_key_rotation(tmpdir, pki, ntsked_cmd, ntsd_cmd):
         "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_p,
         "HOURGLASS_NTS_COOKIE_KEY_RELOAD_S": "1",
     })
-    p_ke = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env_ke, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    p_ntp = subprocess.Popen(ntsd_cmd, cwd=ROOT, env=env_ntp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p_ke = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env_ke, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p_ntp = subprocess.Popen(ntsd_cmd, cwd=SIGIL_ROOT, env=env_ntp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         wait_tcp(ke_port)
         time.sleep(0.2)
@@ -578,6 +581,69 @@ def test_p2_8_live_key_rotation(tmpdir, pki, ntsked_cmd, ntsd_cmd):
                 p.kill()
 
 
+def test_p2_8_async_reload_window(tmpdir, pki, ntsked_cmd, ntsd_cmd):
+    """P2-1: ntsked が先に鍵更新を読み込み、ntsd の定期リロード間隔（300 秒）内でも
+    ntsd が未知 cookie に対してオンデマンド再読み込みして即座に受理することを検証する。
+    あわせて hex-only 鍵ファイル（P2-2）でも旧鍵 cookie の 2 世代猶予が保たれることを検証する。"""
+    ca_pem, cert_p, key_p, ckey_p = write_secret_files(tmpdir, pki, KEY1.hex() + "\n")
+    ke_port = free_tcp_port()
+    ntp_port = free_udp_port()
+    env_ke = dict(os.environ)
+    env_ke.update({
+        "HOURGLASS_NTSKE_HOST": "127.0.0.1",
+        "HOURGLASS_NTSKE_PORT": str(ke_port),
+        "HOURGLASS_NTS_CERT_FILE": cert_p,
+        "HOURGLASS_NTS_KEY_FILE": key_p,
+        "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_p,
+        "HOURGLASS_NTS_COOKIE_KEY_RELOAD_S": "1",
+        "HOURGLASS_NTS_NTP_PORT": str(ntp_port),
+    })
+    env_ntp = dict(os.environ)
+    env_ntp.update({
+        "HOURGLASS_NTP_HOST": "127.0.0.1",
+        "HOURGLASS_NTP_PORT": str(ntp_port),
+        "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_p,
+        "HOURGLASS_NTS_COOKIE_KEY_RELOAD_S": "300",
+    })
+    p_ke = subprocess.Popen(ntsked_cmd, cwd=SIGIL_ROOT, env=env_ke, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p_ntp = subprocess.Popen(ntsd_cmd, cwd=SIGIL_ROOT, env=env_ntp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        wait_tcp(ke_port)
+        time.sleep(0.2)
+
+        # 世代 1（hex-only）で cookie 取得・測定
+        c2s_1, s2c_1, cookies_1, got_port = ntske_client_exchange(ke_port, ca_pem)
+        assert got_port == ntp_port
+        st_init, _ = nts_ntp_ask(ntp_port, c2s_1, s2c_1, cookies_1[0])
+        assert st_init == "OK"
+
+        # 鍵ファイルを hex-only の KEY2 へ置き換え、ntsked の 1 秒間隔だけ待つ（ntsd は 300 秒間隔のまま）
+        atomic_write(ckey_p, KEY2.hex() + "\n")
+        time.sleep(1.2)
+        c2s_2, s2c_2, cookies_2, _ = ntske_client_exchange(ke_port, ca_pem)
+
+        # ntsd は 300 秒定期リロード前だが、新世代 cookie を受けてオンデマンド再読み込みし OK を返すこと
+        st_new, _ = nts_ntp_ask(ntp_port, c2s_2, s2c_2, cookies_2[0])
+        assert st_new == "OK", f"ntsd failed to on-demand reload for new cookie: {st_new}"
+
+        # 同一 default_key_id の hex-only 更新でも、旧世代（KEY1）の cookie が 2 世代猶予で受理されること
+        st_prev, _ = nts_ntp_ask(ntp_port, c2s_1, s2c_1, cookies_1[1])
+        assert st_prev == "OK", f"hex-only previous-generation cookie rejected: {st_prev}"
+
+        return {
+            "hex_only_gen1_initial": st_init,
+            "async_ntsd_300s_new_cookie": st_new,
+            "hex_only_gen1_grace_after_rot": st_prev,
+        }
+    finally:
+        for p in (p_ke, p_ntp):
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
 def main():
     pki = gen_pki()
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -588,11 +654,12 @@ def main():
         results["p2_3_default_load"] = test_p2_3_default_load(tmpdir, pki, ntsked_cmd)
         results["p2_8_fd_passing"] = test_p2_8_fd_passing(tmpdir, pki, ntsked_cmd, ntsd_cmd)
         results["p2_8_live_key_rotation"] = test_p2_8_live_key_rotation(tmpdir, pki, ntsked_cmd, ntsd_cmd)
+        results["p2_8_async_reload_window"] = test_p2_8_async_reload_window(tmpdir, pki, ntsked_cmd, ntsd_cmd)
         if JSON_OUT:
             with open(JSON_OUT, "w") as f:
                 json.dump(results, f, indent=2, ensure_ascii=False)
         print(json.dumps(results, ensure_ascii=False))
-        print("第 5 段結合・負荷・鍵更新試験（P2-3・P2-8 5 項目）通過")
+        print("第 5 段結合・負荷・鍵更新試験（P2-3・P2-8 6 項目）通過")
 
 
 if __name__ == "__main__":

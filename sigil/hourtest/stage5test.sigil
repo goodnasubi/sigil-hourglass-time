@@ -563,8 +563,8 @@ fn group3() -> Int
         }
       }
       // 306: 鍵 1 で cookie を作り、鍵 2 へ世代交代しても鍵 1 の cookie が開ける（2 世代保持）
-      let c2s = Secret.from_bytes(hx(k1));
-      let s2c = Secret.from_bytes(hx(k2));
+      let c2s = Secret.from_bytes(hx(k1.clone()));
+      let s2c = Secret.from_bytes(hx(k2.clone()));
       let nonce = hx("000102030405060708090a0b0c0d0e0f");
       match make_cookie(&ring1, &c2s, &s2c, &nonce) {
         Err(e) => {
@@ -590,6 +590,59 @@ fn group3() -> Int
                 Some(ring3) => {
                   if open_cookie(&ring3, &cookie1).is_ok() {
                     return 308;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 309〜311: hex-only 鍵ファイル（同一 default_key_id）でのローテーションでも
+  // 2 世代猶予（current と previous の両方が開ける）と旧々世代の追い出しが保たれること
+  match load_cookie_key_ring_from_text(&k1, 1) {
+    None => {
+      return 309;
+    }
+    Some(hr1) => {
+      let c2s_h = Secret.from_bytes(hx(k1.clone()));
+      let s2c_h = Secret.from_bytes(hx(k2.clone()));
+      let nonce_h = hx("0f0e0d0c0b0a09080706050403020100");
+      match make_cookie(&hr1, &c2s_h, &s2c_h, &nonce_h) {
+        Err(e) => {
+          return 309;
+        }
+        Ok(hcookie1) => {
+          match reload_cookie_key_ring_from_text(&hr1, &k2, 1) {
+            None => {
+              return 309;
+            }
+            Some(hr2) => {
+              if hr2.current.key_id != 1 || hr2.previous.is_none() {
+                return 309;
+              }
+              if open_cookie(&hr2, &hcookie1).is_err() {
+                return 310;
+              }
+              match make_cookie(&hr2, &c2s_h, &s2c_h, &nonce_h) {
+                Err(e) => {
+                  return 310;
+                }
+                Ok(hcookie2) => {
+                  if open_cookie(&hr2, &hcookie2).is_err() {
+                    return 310;
+                  }
+                  match reload_cookie_key_ring_from_text(&hr2, &k3, 1) {
+                    None => {
+                      return 311;
+                    }
+                    Some(hr3) => {
+                      if open_cookie(&hr3, &hcookie1).is_ok() || open_cookie(&hr3, &hcookie2).is_err() {
+                        return 311;
+                      }
+                    }
                   }
                 }
               }

@@ -23,6 +23,7 @@ use hourglass.ntske.build_ntske_request;
 use hourglass.ntske.handle_ntske_request;
 use hourglass.ntske.ntske_error_code;
 use hourglass.ntske.parse_ntske_response;
+use hourglass.ntsserver.answer_nts;
 use hourglass.ntsserver.handle_nts_datagram;
 use hourglass.ratelimit.rate_allow;
 use hourglass.ratelimit.rate_new;
@@ -602,8 +603,28 @@ pub fn nts_serve_loop(sock: &mut UdpSocket, cfg: &ServerConfig, ring: &CookieKey
   return handled;
 }
 
+fn is_ntsn_response(pkt: &Bytes) -> Bool
+  intent "応答パケットが NTSN KoD（stratum=0, refid=NTSN）か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return pkt.byte_len() >= 48 && pkt.get(1).unwrap_or(1) == 0 && pkt.get(12).unwrap_or(0) == 78 && pkt.get(13).unwrap_or(0) == 84 && pkt.get(14).unwrap_or(0) == 83 && pkt.get(15).unwrap_or(0) == 78;
+}
+
+fn ring_changed(a: &CookieKeyRing, b: &CookieKeyRing) -> Bool
+  intent "2 つの CookieKeyRing の現在鍵 ID または鍵素材が異なるか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let ab = a.current.key.expose();
+  let bb = b.current.key.expose();
+  return a.current.key_id != b.current.key_id || !ct_eq(&ab, &bb);
+}
+
 pub fn nts_serve_loop_reloading(sock: &mut UdpSocket, cfg: &ServerConfig, initial_ring: &CookieKeyRing, cookie_key_file: &String, default_key_id: Int, reload_interval_s: Int, budget: Int) -> Int
-  intent "cookie 鍵の定期再読み込み付き NTS 認証済み NTPv4 サーバループ"
+  intent "cookie 鍵の定期再読み込みと未知 cookie 時のオンデマンド再読み込み付き NTS 認証済み NTPv4 サーバループ"
   requires none
   ensures none
   effects clock, fs.read, net.server, random, task.suspend
@@ -611,6 +632,8 @@ pub fn nts_serve_loop_reloading(sock: &mut UdpSocket, cfg: &ServerConfig, initia
   let c = honest_config(&cfg);
   let mut ring = initial_ring.clone();
   let mut last_reload = clock.monotonic_nanos().unwrap_or(0);
+  let mut has_ondemand_reload = false;
+  let mut last_ondemand_reload = 0;
   let mut rate = new_rate(&c);
   let mut inflight = inflight_new(c.max_inflight);
   let mut handled = 0;
@@ -640,7 +663,30 @@ pub fn nts_serve_loop_reloading(sock: &mut UdpSocket, cfg: &ServerConfig, initia
         }
         match handle_nts_datagram(&c, &ring, &mut rate, &mut inflight, &data, &host, now, utc, utc, &rn, &cnonces) {
           Some(out) => {
-            match sock.send_to(&out, &host, port) {
+            let mut resp = out;
+            // ntsked が先に鍵ファイルを再読み込みして新世代 cookie を発行した直後の
+            // リロード間隔ズレで NTSN を返さないよう、RRL 通過後の NTSN 応答に対して
+            // クールダウン（1 秒）付きでオンデマンド再読み込みを試みる。
+            if is_ntsn_response(&resp) && reload_interval_s > 0 && cookie_key_file.byte_len() > 0 && (!has_ondemand_reload || now - last_ondemand_reload >= 1000000000) {
+              has_ondemand_reload = true;
+              last_ondemand_reload = now;
+              match reload_cookie_key_file(&ring, &cookie_key_file, default_key_id) {
+                Some(next_ring) => {
+                  if ring_changed(&ring, &next_ring) {
+                    ring = next_ring;
+                    last_reload = now;
+                    match answer_nts(&c, &ring, &data, utc, utc, &rn, &cnonces) {
+                      Some(retry_out) => {
+                        resp = retry_out;
+                      }
+                      None => {}
+                    }
+                  }
+                }
+                None => {}
+              }
+            }
+            match sock.send_to(&resp, &host, port) {
               Ok(u) => {}
               Err(e) => {}
             }

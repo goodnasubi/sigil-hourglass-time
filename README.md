@@ -8,7 +8,7 @@
 
 ## 状態
 
-[ADR 0074](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0074-hourglass-time.md) の決定 6 の段 1「純粋な核」、段 2「閉域での相互運用」、段 3「認証済みの取得と配布（NTS / NTS-KE）」を実装した。段 1 は副作用を持たない算術と状態、段 2 は UDP の mode 3/4 の送受信とポーリング・KoD・時刻源の集約、段 3 は前提の TLS 1.3 クライアント/サーバー・X.509 検証・TLS Exporter・`AEAD_AES_SIV_CMAC_256` と、NTS-KE・NTS 認証済み NTPv4・cookie 管理とバックオフを載せた。ホスト時計の補正・観測（段 4）、長時間ファジングと外部公開（段 5）は含まない。
+[ADR 0074](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0074-hourglass-time.md) の決定 6 の段 1「純粋な核」、段 2「閉域での相互運用」、段 3「認証済みの取得と配布（NTS / NTS-KE）」を実装した。段 1 は副作用を持たない算術と状態、段 2 は UDP の mode 3/4 の送受信とポーリング・KoD・時刻源の集約、段 3 は前提の TLS 1.3 クライアント/サーバー・X.509 検証・TLS Exporter・`AEAD_AES_SIV_CMAC_256` と、NTS-KE・NTS 認証済み NTPv4・cookie 管理とバックオフを載せた。段 4「ホスト時計と観測」で、ホスト時計の補正の方針と権限の分離、Argus 形式の観測、起動と時刻準備完了の分離、期限両端の試験を足し、PR #6 のレビューの P2 10 件を整理した（[docs/stage4-p2-triage.md](docs/stage4-p2-triage.md)）。長時間ファジングと外部公開（段 5）は含まない。
 
 ## 構成（`sigil/hourglass/`）
 
@@ -48,6 +48,16 @@
 
 細則（ADR に文面のない、段 1 で決めた点）: VN は 4 だけを受け付ける（VN 3 以下は対象外）。MAC は、48 バイトの後ろの残りがちょうど 20 または 24 バイトのときに限って MAC とする（RFC 7822 の区別。拡張フィールドの途中の 20・24 バイトは区別できない）。符号化（`encode_packet`）は、復号で MAC に変わってしまうパケット（MAC のない最後の拡張フィールドの長さが 20・24 バイト）を作らず、BadExtension にする。
 
+段 4 で足したもの（`sigil/hourglass/`）:
+
+| モジュール | 内容 |
+|---|---|
+| `hostclock` | ホスト時計の補正の方針と境界（入出力なし）。**既定は補正しない**（見積もりだけ）。補正を有効にしても、待ち受けのプロセス（`Listener`）は拒否し、権限を持つ補正主体（`Corrector`）だけが計画できる。step は稼働前（`PreService`）の 128 ms 以上のずれだけ、稼働中（`InService`）は slew（±500 ppm）だけで、step が要るほどのずれは未同期にして再取得（`Reacquire`）。slew 中の壁時計は後退しない。壁時計の不連続の検知と、発振器の誤差の仮定（500 ppm）を壁時計の分解能を含めて確かめる関数 |
+| `observe` | Argus 形式の観測（ADR 0067 決定 2・3）。WARN は絶対オフセット 100 ms 以上、ERROR は残留誤差上限 500 ms 超・品質不明・信頼喪失（供給停止）、INFO は回復（有効な測定が 3 回連続・80 ms 未満・400 ms 以下）。状態遷移だけを UTF-8 の NDJSON 1 行（`ts`・`component`・`level`・`fields`・`msg`）にし、ゲージ 3 つ（`hourglass_time_clock_offset_seconds`・`hourglass_time_clock_error_bound_seconds`・`hourglass_time_clock_trusted`）の行を作る。不明な値はゼロにせず行を出さない。出力は固定の語と数値だけで、トークン・cookie・未検証の入力を含まない。`argus_observe` への依存は足さず、同じ形式を自前で組み立てる |
+| `readiness` | 起動と時刻準備完了の分離（0 未起動・1 起動済み・2 時刻準備完了）。再起動は時計と観測器を作り直し、改めて測定を得るまで検証用の時刻を供給しない。観測器が信頼を取り消している間も供給しない（fail-closed） |
+
+注意（OS の境界）: Sigil の標準ライブラリの壁時計は秒単位で、サブ秒の取得や `adjtimex`・`clock_settime` の入口がない（標準ライブラリの追加が要る。本リポジトリの範囲外なので Issue #7 で報告した）。このため、補正は計画（`hostclock.plan`）の判断までを実装・試験し、OS を実際に動かす補正主体は実装していない。`tools/host_clock_check.py` は、実機でサブ秒の時計が取れること、壁時計と単調時計の速さの差が 500 ppm 以内であることを確かめる（水晶の絶対誤差の測定ではない）。
+
 ## 検査
 
 ```bash
@@ -64,4 +74,4 @@ scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場�
 - **段 2 の試験**（`sigil/hourtest/nettest.sigil`）は、注入時計の下で、決定 2 の表の境界（入力 47・48・1,232・1,233 バイト、応答 ≤ 要求、同時処理 256・257、受信 20・21 件と窓の境界、状態表 10,000 件、源 0・1・2・8・9、送信は 64 秒ちょうどから）、ポーリングの系列（64 → … → 1,024、失敗で 2 倍、64 に戻る）、KoD、要求との対応（1 度だけ・期限内）、途絶えとホールドオーバー、未同期の応答を確かめる。状態表 10,000 件の境界は評価器が遅いためネイティブ出力だけで実行する。
 - **段 3 の試験**（`sigil/hourtest/ntstest.sigil`）は、`AEAD_AES_SIV_CMAC_256`（RFC 5297 ベクタと改ざん検出）、X.509 チェーン・SAN・粗時刻誤差区間・CRL 失効・時計初期化失敗、TLS 1.3 ハンドシェイクと TLS Exporter、NTS-KE レコード・信頼範囲検証・cookie 鍵ローテーション、NTS 認証済み NTPv4（正常・認証子不正・再送・平文降格・応答長 ≤ 要求長・未同期・`NTSN`）、cookie 補充優先（`< 4`）とバックオフ（1 分〜1 時間）を確かめる。
 - **相互運用試験**（`tests/interop.py`・`tests/nts_interop.py`）は、127.0.0.1 の非特権ポートで、段 2（ntplib 0.4.0・Python サーバー）および段 3（pyOpenSSL TLS 1.3 + cryptography AESSIV の独立実装と `ntsked`・`ntsd`・`ntsq` の双方向、6 種の否定試験を含む）を確かめる。
-- **変異試験**（`tools/mutation_check.py`）は、実装を 62 か所壊して、そのたびに試験が落ちることを確かめる（試験の検出力）。
+- **変異試験**（`tools/mutation_check.py`）は、実装を 95 か所壊して、そのたびに試験が落ちることを確かめる（試験の検出力）。

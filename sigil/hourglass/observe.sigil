@@ -1,0 +1,437 @@
+// Argus 形式の観測（ADR 0074 決定 4・ADR 0067 決定 2・3）。入出力を持たない純粋な部品。
+// 認証済み測定ごとに符号付きオフセット（ローカルが先なら正）と残留誤差上限を受け取り、状態遷移だけを 1 行の NDJSON ログにする。
+//   WARN : 絶対オフセット 100 ms 以上（誤差上限は 500 ms 以下）
+//   ERROR: 残留誤差上限 500 ms 超・品質不明・信頼喪失（直ちに検証用の時刻を供給しない: trusted = 0）
+//   INFO : WARN・ERROR からの回復。有効な測定が 3 回連続し、絶対オフセット 80 ms 未満かつ残留誤差上限 400 ms 以下
+// ゲージ: hourglass_time_clock_offset_seconds・hourglass_time_clock_error_bound_seconds・hourglass_time_clock_trusted（0 か 1）。
+// 無効・不明な測定値はゼロとして出さず、ゲージの行を出さない。出力はこの部品が決める固定の語と数値だけで、トークン・cookie・未検証の入力は受け取らない。
+// ts は ADR 0067 の UTC RFC 3339（ミリ秒、`YYYY-MM-DDTHH:MM:SS.mmmZ`）。
+
+module hourglass.observe
+  targets server
+  trust none
+
+pub fn warn_offset_ns() -> Int
+  intent "WARN にする絶対オフセットのしきい値（100 ms）"
+  requires none
+  ensures result == 100000000
+  effects none
+{
+  return 100000000;
+}
+
+pub fn error_bound_ns() -> Int
+  intent "ERROR にする残留誤差上限のしきい値（500 ms を超える）"
+  requires none
+  ensures result == 500000000
+  effects none
+{
+  return 500000000;
+}
+
+pub fn recover_offset_ns() -> Int
+  intent "回復の絶対オフセット（80 ms 未満）"
+  requires none
+  ensures result == 80000000
+  effects none
+{
+  return 80000000;
+}
+
+pub fn recover_bound_ns() -> Int
+  intent "回復の残留誤差上限（400 ms 以下）"
+  requires none
+  ensures result == 400000000
+  effects none
+{
+  return 400000000;
+}
+
+pub fn recover_streak() -> Int
+  intent "回復に要る連続した有効な測定の数（3）"
+  requires none
+  ensures result == 3
+  effects none
+{
+  return 3;
+}
+
+// 状態: 0 未観測・1 正常・2 WARN・3 ERROR。
+pub struct Observer {
+  state: Int,
+  good_streak: Int,
+}
+
+pub fn observer_new() -> Observer
+  intent "未観測の観測器（供給しない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Observer { state: 0, good_streak: 0 };
+}
+
+// 検証用の時刻を供給してよいか（hourglass_time_clock_trusted）。未観測・ERROR は供給しない。
+pub fn trusted(o: &Observer) -> Bool
+  intent "観測器が検証用の時刻の供給を許すか"
+  requires none
+  ensures none
+  effects none
+{
+  return o.state == 1 || o.state == 2;
+}
+
+pub enum Obs {
+  // 有効な測定: オフセット（ナノ秒。ローカルが先なら正）と残留誤差上限（ナノ秒。非負）。
+  Measured(Int, Int),
+  // 無効・品質不明の測定（値は出さない）。
+  Unknown,
+  // 信頼の喪失（認証の失敗・時刻源の信頼の喪失・不連続・未同期への遷移）。
+  Revoked,
+}
+
+// 観測の結果: 更新後の観測器・ログ 1 行（遷移がなければ空）・ゲージの値（None は出さない）。
+pub struct Observation {
+  next: Observer,
+  log: String,
+  offset_ns: Option<Int>,
+  bound_ns: Option<Int>,
+  trusted: Bool,
+}
+
+fn abs(v: Int) -> Int
+  intent "絶対値"
+  requires none
+  ensures none
+  effects none
+{
+  if v < 0 {
+    return 0 - v;
+  }
+  return v;
+}
+
+pub fn dec(n: Int) -> String
+  intent "整数を 10 進の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut v = n;
+  if v < 0 {
+    out.push(45);
+    v = 0 - v;
+  }
+  let mut digits = Bytes.new();
+  if v == 0 {
+    digits.push(48);
+  }
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut i = digits.byte_len();
+  while i > 0 {
+    i = i - 1;
+    out.push(digits.get(i).unwrap_or(48));
+  }
+  return out.to_string_utf8().unwrap_or("0");
+}
+
+fn pad(n: Int, width: Int) -> Bytes
+  intent "非負の整数を、0 埋めの 10 進にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut digits = Bytes.new();
+  let mut v = n;
+  let mut i = 0;
+  while i < width {
+    digits.push(48 + v % 10);
+    v = v / 10;
+    i = i + 1;
+  }
+  let mut out = Bytes.new();
+  let mut k = width;
+  while k > 0 {
+    k = k - 1;
+    out.push(digits.get(k).unwrap_or(48));
+  }
+  return out;
+}
+
+// Unix 時刻（ナノ秒）を `YYYY-MM-DDTHH:MM:SS.mmmZ` にする（ミリ秒は切り捨て）。負・2100 年以上は 1970-01-01 に写す（不明な時刻を作らないための固定値ではなく、呼び出し側が有効な時刻だけを渡す前提）。
+pub fn rfc3339(unix_ns: Int) -> String
+  intent "Unix 時刻のナノ秒を UTC の RFC 3339（ミリ秒）にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut ns = unix_ns;
+  if ns < 0 {
+    ns = 0;
+  }
+  let secs = ns / 1000000000;
+  let millis = ns % 1000000000 / 1000000;
+  let days = secs / 86400;
+  let rest = secs % 86400;
+  // 1970-01-01 からの日数を暦に直す（Howard Hinnant の civil_from_days）。
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let y = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let mut m = mp + 3;
+  if mp >= 10 {
+    m = mp - 9;
+  }
+  let mut year = y;
+  if m <= 2 {
+    year = y + 1;
+  }
+  let mut out = Bytes.new();
+  out.extend(&pad(year, 4));
+  out.push(45);
+  out.extend(&pad(m, 2));
+  out.push(45);
+  out.extend(&pad(d, 2));
+  out.push(84);
+  out.extend(&pad(rest / 3600, 2));
+  out.push(58);
+  out.extend(&pad(rest % 3600 / 60, 2));
+  out.push(58);
+  out.extend(&pad(rest % 60, 2));
+  out.push(46);
+  out.extend(&pad(millis, 3));
+  out.push(90);
+  return out.to_string_utf8().unwrap_or("1970-01-01T00:00:00.000Z");
+}
+
+// ナノ秒を、秒の小数の文字列（符号付き、9 桁）にする。例: -1500000000 → "-1.500000000"。
+pub fn seconds_text(ns: Int) -> String
+  intent "ナノ秒を秒の小数（9 桁）の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut v = ns;
+  if v < 0 {
+    out.push(45);
+    v = 0 - v;
+  }
+  out.extend(&dec(v / 1000000000).as_bytes());
+  out.push(46);
+  out.extend(&pad(v % 1000000000, 9));
+  return out.to_string_utf8().unwrap_or("0.000000000");
+}
+
+fn level_text(st: Int) -> String
+  intent "状態のログの水準"
+  requires none
+  ensures none
+  effects none
+{
+  return match st {
+    2 => "WARN",
+    3 => "ERROR",
+    _ => "INFO",
+  };
+}
+
+// 状態遷移の 1 行（ts・component・level・fields・msg の順。fields は数値と固定の理由だけ）。
+fn log_line(ts: &String, level: String, reason: String, msg: String, offset: Option<Int>, bound: Option<Int>) -> String
+  intent "状態遷移を 1 行の NDJSON にする（改行は付けない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&"{\"ts\":\"".as_bytes());
+  out.extend(&ts.as_bytes());
+  out.extend(&"\",\"component\":\"hourglass-time\",\"level\":\"".as_bytes());
+  out.extend(&level.as_bytes());
+  out.extend(&"\",\"fields\":{\"reason\":\"".as_bytes());
+  out.extend(&reason.as_bytes());
+  out.push(34);
+  match offset {
+    Some(v) => {
+      out.extend(&",\"offset_ns\":".as_bytes());
+      out.extend(&dec(v).as_bytes());
+    }
+    None => {}
+  }
+  match bound {
+    Some(v) => {
+      out.extend(&",\"error_bound_ns\":".as_bytes());
+      out.extend(&dec(v).as_bytes());
+    }
+    None => {}
+  }
+  out.extend(&"},\"msg\":\"".as_bytes());
+  out.extend(&msg.as_bytes());
+  out.extend(&"\"}".as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn quiet(next: Observer, offset: Option<Int>, bound: Option<Int>) -> Observation
+  intent "遷移のない観測"
+  requires none
+  ensures none
+  effects none
+{
+  let t = trusted(&next);
+  return Observation { next: next, log: "", offset_ns: offset, bound_ns: bound, trusted: t };
+}
+
+fn lost(o: &Observer, ts: &String, reason: String, msg: String) -> Observation
+  intent "信頼の喪失・品質不明: ERROR にして供給しない（ゲージのオフセットと誤差上限は出さない）"
+  requires none
+  ensures none
+  effects none
+{
+  let next = Observer { state: 3, good_streak: 0 };
+  // 既に ERROR のときは同じ行を繰り返さない（状態遷移だけを記録する）。
+  let mut line = "";
+  if o.state != 3 {
+    line = log_line(&ts, "ERROR", reason, msg, None, None);
+  }
+  return Observation { next: next, log: line, offset_ns: None, bound_ns: None, trusted: false };
+}
+
+// 観測を 1 つ処理する。ts は呼び出し側が渡す、事象の時刻（RFC 3339）。
+pub fn observe(o: &Observer, e: &Obs, ts: &String) -> Observation
+  intent "認証済み測定の観測を処理し、状態遷移の行とゲージの値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    Obs.Unknown => lost(&o, &ts, "quality_unknown", "品質が不明のため、検証用の時刻の供給を停止した"),
+    Obs.Revoked => lost(&o, &ts, "trust_revoked", "信頼が失われたため、検証用の時刻の供給を停止した"),
+    Obs.Measured(offset, bound) => measured(&o, offset + 0, bound + 0, &ts),
+  };
+}
+
+fn measured(o: &Observer, offset: Int, bound: Int, ts: &String) -> Observation
+  intent "有効な測定の観測（しきい値とヒステリシス）"
+  requires none
+  ensures none
+  effects none
+{
+  if bound < 0 {
+    return lost(&o, &ts, "quality_unknown", "品質が不明のため、検証用の時刻の供給を停止した");
+  }
+  if bound > error_bound_ns() {
+    let next = Observer { state: 3, good_streak: 0 };
+    let mut line = "";
+    if o.state != 3 {
+      line = log_line(&ts, "ERROR", "error_bound_exceeded", "残留誤差上限が 500 ms を超えたため、検証用の時刻の供給を停止した", Some(offset), Some(bound));
+    }
+    return Observation { next: next, log: line, offset_ns: Some(offset), bound_ns: Some(bound), trusted: false };
+  }
+  let off = abs(offset);
+  let good = off < recover_offset_ns() && bound <= recover_bound_ns();
+  if off >= warn_offset_ns() {
+    // ERROR は、回復の条件（有効な測定が 3 回連続）を満たすまで解除しない。WARN の分岐を通っても供給を再開しない。
+    if o.state == 3 {
+      return Observation { next: Observer { state: 3, good_streak: 0 }, log: "", offset_ns: Some(offset), bound_ns: Some(bound), trusted: false };
+    }
+    let next = Observer { state: 2, good_streak: 0 };
+    let mut line = "";
+    if o.state != 2 {
+      line = log_line(&ts, "WARN", "offset_large", "オフセットが 100 ms 以上になった", Some(offset), Some(bound));
+    }
+    return Observation { next: next, log: line, offset_ns: Some(offset), bound_ns: Some(bound), trusted: true };
+  }
+  // 100 ms 未満。
+  if o.state == 0 {
+    // 初回の有効な測定: 回復の連続は要らない。
+    let next = Observer { state: 1, good_streak: 0 };
+    return Observation { next: next, log: log_line(&ts, "INFO", "synchronized", "時刻の同期を確認した", Some(offset), Some(bound)), offset_ns: Some(offset), bound_ns: Some(bound), trusted: true };
+  }
+  if o.state == 1 {
+    return quiet(Observer { state: 1, good_streak: 0 }, Some(offset), Some(bound));
+  }
+  // WARN・ERROR からの回復: 3 回連続して回復の条件を満たす。条件を外れたら数え直す。
+  if !good {
+    return Observation { next: Observer { state: o.state, good_streak: 0 }, log: "", offset_ns: Some(offset), bound_ns: Some(bound), trusted: o.state == 2 };
+  }
+  let streak = o.good_streak + 1;
+  if streak >= recover_streak() {
+    let next = Observer { state: 1, good_streak: 0 };
+    return Observation { next: next, log: log_line(&ts, "INFO", "recovered", "時刻が回復した（有効な測定が 3 回連続）", Some(offset), Some(bound)), offset_ns: Some(offset), bound_ns: Some(bound), trusted: true };
+  }
+  return Observation { next: Observer { state: o.state, good_streak: streak }, log: "", offset_ns: Some(offset), bound_ns: Some(bound), trusted: o.state == 2 };
+}
+
+// 観測の結果のログの前に、別の遷移のログ（例: 読み取りで検出した不連続の ERROR）を付ける。両方あれば改行でつなぐ（NDJSON の 2 行）。
+pub fn prepend_log(ob: &Observation, first: &String) -> Observation
+  intent "観測の結果のログの前に別のログを付けた複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut line = ob.log.clone();
+  if first.byte_len() > 0 {
+    if ob.log.byte_len() > 0 {
+      let mut b = first.as_bytes();
+      b.push(10);
+      b.extend(&ob.log.as_bytes());
+      line = b.to_string_utf8().unwrap_or("");
+    } else {
+      line = first.clone();
+    }
+  }
+  return Observation { next: ob.next.clone(), log: line, offset_ns: ob.offset_ns.clone(), bound_ns: ob.bound_ns.clone(), trusted: ob.trusted };
+}
+
+fn gauge_line(ts: &String, name: String, value: String) -> String
+  intent "ゲージ 1 つの NDJSON の 1 行（ADR 0067 決定 3 の形）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&"{\"ts\":\"".as_bytes());
+  out.extend(&ts.as_bytes());
+  out.extend(&"\",\"component\":\"hourglass-time\",\"name\":\"".as_bytes());
+  out.extend(&name.as_bytes());
+  out.extend(&"\",\"type\":\"gauge\",\"value\":".as_bytes());
+  out.extend(&value.as_bytes());
+  out.extend(&",\"labels\":{}}".as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// ゲージの行。無効・不明な値（None）はゼロにせず、その行を出さない。trusted は常に 0 か 1。
+pub fn gauge_lines(ob: &Observation, ts: &String) -> List<String>
+  intent "ゲージの NDJSON の行を返す（不明な値は出さない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut lines = List.new();
+  match ob.offset_ns {
+    Some(v) => {
+      lines.push(gauge_line(&ts, "hourglass_time_clock_offset_seconds", seconds_text(v)));
+    }
+    None => {}
+  }
+  match ob.bound_ns {
+    Some(v) => {
+      lines.push(gauge_line(&ts, "hourglass_time_clock_error_bound_seconds", seconds_text(v)));
+    }
+    None => {}
+  }
+  let mut t = "0";
+  if ob.trusted {
+    t = "1";
+  }
+  lines.push(gauge_line(&ts, "hourglass_time_clock_trusted", t));
+  return lines;
+}

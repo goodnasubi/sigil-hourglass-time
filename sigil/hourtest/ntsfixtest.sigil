@@ -1,0 +1,419 @@
+// 第 4 段: PR #6 のレビュー（P2）の修正の試験。
+// 1: 認証子不正は、未処理の要求（T1・Unique ID）に対応する応答のときだけ NTS-KE を再実行する（P2-1）
+// 2: Authenticator の後ろの拡張フィールドを拒否する（P2-2）
+// 3: 認証済みの KoD（RATE は間隔 2 倍・DENY と RSTR は無効化・測定で間隔 64 に戻る）（P2-6）
+// `run` は 0 か、最初に落ちた番号（グループ × 100 + 項目）を返す。
+
+module hourtest.ntsfixtest
+  targets server
+  trust none
+
+use hourglass.ntpserver.default_server_config;
+use hourglass.nts.build_nts_response;
+use hourglass.nts.verify_nts_response;
+use hourglass.ntsclient.NtsClient;
+use hourglass.ntsclient.nts_client_error_code;
+use hourglass.ntsclient.nts_client_new;
+use hourglass.ntsclient.nts_reason_auth_failed;
+use hourglass.ntsclient.nts_reason_bad_packet;
+use hourglass.ntsclient.nts_reason_replay_or_unmatched;
+use hourglass.ntsclient.nts_reply_code;
+use hourglass.ntsclient.nts_reply_kind;
+use hourglass.ntsclient.on_nts_response;
+use hourglass.ntsclient.on_ntske_succeeded;
+use hourglass.ntsclient.prepare_nts_request;
+use hourglass.ntske.CookieKeyRing;
+use hourglass.ntske.build_ntske_request;
+use hourglass.ntske.handle_ntske_request;
+use hourglass.ntske.new_cookie_key_ring;
+use hourglass.ntske.parse_ntske_response;
+use hourglass.ntsserver.answer_nts;
+use hourglass.packet.decode_packet;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourtest.support.hex;
+
+fn hx(s: String) -> Bytes
+  intent "hex 文字列を Bytes にする"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&s).unwrap_or(Bytes.new());
+}
+
+fn flip_last(b: &Bytes) -> Bytes
+  intent "末尾のバイトの LSB を反転したコピー"
+  requires 1 <= b.byte_len()
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(b.byte_len());
+  let mut i = 0;
+  while i < b.byte_len() {
+    let mut v = b.get(i).unwrap_or(0);
+    if i == b.byte_len() - 1 {
+      v = v ^ 1;
+    }
+    out.push(v);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn nonces8() -> List<Bytes>
+  intent "決定的な 16 バイトの nonce を 8 個"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < 8 {
+    let mut b = Bytes.with_capacity(16);
+    let mut j = 0;
+    while j < 16 {
+      b.push(9 + i * 17 + j * 13 & 255);
+      j = j + 1;
+    }
+    out.push(b);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn t1_utc() -> Int
+  intent "試験の T1（UTC ナノ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1780272000 * 1000000000;
+}
+
+fn uid_a() -> Bytes
+  intent "Unique ID A"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+}
+
+fn uid_b() -> Bytes
+  intent "Unique ID B"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf");
+}
+
+fn c2s_key() -> Secret
+  intent "C2S 鍵"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes(hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"));
+}
+
+fn s2c_key() -> Secret
+  intent "S2C 鍵"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes(hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"));
+}
+
+// NTS-KE を終えたクライアント（cookie 8 個）を作る。
+fn ready_client() -> Option<NtsClient>
+  intent "NTS-KE を終えたクライアントを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let k_master = hx("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30");
+  let ring = new_cookie_key_ring(1, k_master)?;
+  let ke_resp = handle_ntske_request(&build_ntske_request(), &ring, &c2s_key(), &s2c_key(), &nonces8(), &None, &Some(5123));
+  let ke = parse_ntske_response(&ke_resp, &"ntske.test", 5123, &List.new()).ok()?;
+  return Some(on_ntske_succeeded(&nts_client_new("ntske.test", 5123), &c2s_key(), &s2c_key(), &ke));
+}
+
+fn ring() -> Option<CookieKeyRing>
+  intent "cookie 鍵の束"
+  requires none
+  ensures none
+  effects none
+{
+  return new_cookie_key_ring(1, hx("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30"));
+}
+
+pub fn group1() -> Int
+  intent "認証子不正: 要求に対応する応答だけが NTS-KE を再実行させる。対応しない応答は状態を変えずに棄却する"
+  requires none
+  ensures none
+  effects none
+{
+  match ready_client() {
+    None => {
+      return 101;
+    }
+    Some(cli0) => {
+      match ring() {
+        None => {
+          return 102;
+        }
+        Some(rg) => {
+          let cfg = default_server_config(t1_utc());
+          let rn = hx("99887766554433221100ffeeddccbbaa");
+          let nonce = hx("1234567890abcdef1234567890abcdef");
+          // 要求 A（cli_a が未処理）と、別の要求 B の応答（認証子を壊す）。
+          match prepare_nts_request(&cli0, 1000000000, t1_utc(), 123, &uid_a(), &nonce) {
+            Err(e) => {
+              return 103;
+            }
+            Ok((cli_a, req_a)) => {
+              match prepare_nts_request(&cli0, 1000000000, t1_utc() + 7000000000, 321, &uid_b(), &nonce) {
+                Err(e) => {
+                  return 104;
+                }
+                Ok((cli_b, req_b)) => {
+                  let resp_a = answer_nts(&cfg, &rg, &req_a, t1_utc() + 5000000, t1_utc() + 6000000, &rn, &nonces8()).unwrap_or(Bytes.new());
+                  let resp_b = answer_nts(&cfg, &rg, &req_b, t1_utc() + 7005000000, t1_utc() + 7006000000, &rn, &nonces8()).unwrap_or(Bytes.new());
+                  if resp_a.byte_len() == 0 || resp_b.byte_len() == 0 {
+                    return 105;
+                  }
+                  // 要求 A に対応する応答の認証子を壊す → NTS-KE の再実行（対応していて、認証だけが不正）。
+                  let (c1, r1) = on_nts_response(&cli_a, &flip_last(&resp_a), 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+                  if nts_reply_kind(&r1) != 2 || nts_reply_code(&r1) != nts_reason_auth_failed() || !c1.need_ntske {
+                    return 106;
+                  }
+                  // 要求 B の応答（認証子を壊す）を、要求 A が未処理のクライアントに渡す → 対応しないので棄却。鍵・cookie・未処理の要求は残る。
+                  let (c2, r2) = on_nts_response(&cli_a, &flip_last(&resp_b), 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+                  if nts_reply_kind(&r2) != 3 || nts_reply_code(&r2) != nts_reason_replay_or_unmatched() {
+                    return 107;
+                  }
+                  if c2.need_ntske || c2.pending.is_none() || c2.cookies.len() != cli_a.cookies.len() || c2.s2c.is_none() {
+                    return 108;
+                  }
+                  // その後、正しい応答 A は受理される（偽装の応答で、正しい応答を受けられなくならない）。
+                  let (c3, r3) = on_nts_response(&c2, &resp_a, 1013000000, t1_utc() + 13000000, 1780272000, 500000000);
+                  if nts_reply_kind(&r3) != 1 {
+                    return 109;
+                  }
+                  return 0;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn group2() -> Int
+  intent "Authenticator の後ろの拡張フィールド（認証の外）を拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  match ready_client() {
+    None => {
+      return 201;
+    }
+    Some(cli0) => {
+      match ring() {
+        None => {
+          return 202;
+        }
+        Some(rg) => {
+          let cfg = default_server_config(t1_utc());
+          let rn = hx("99887766554433221100ffeeddccbbaa");
+          match prepare_nts_request(&cli0, 1000000000, t1_utc(), 123, &uid_a(), &hx("1234567890abcdef1234567890abcdef")) {
+            Err(e) => {
+              return 203;
+            }
+            Ok((cli_a, req_a)) => {
+              let resp = answer_nts(&cfg, &rg, &req_a, t1_utc() + 5000000, t1_utc() + 6000000, &rn, &nonces8()).unwrap_or(Bytes.new());
+              // 先頭 4 バイト 0x0200（未知の型）・長さ 16 の拡張を、応答の末尾（Authenticator の後ろ）へ足す。
+              let mut tail = resp.clone();
+              tail.extend(&hx("02000010000000000000000000000000"));
+              let (c1, r1) = on_nts_response(&cli_a, &tail, 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+              if nts_reply_kind(&r1) != 3 || nts_reply_code(&r1) != nts_reason_bad_packet() {
+                return 204;
+              }
+              match verify_nts_response(&tail, &s2c_key()) {
+                Ok(v) => {
+                  return 205;
+                }
+                Err(e) => {}
+              }
+              // 元の応答は受理される（変更前と同じ）。
+              let (c2, r2) = on_nts_response(&cli_a, &resp, 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+              if nts_reply_kind(&r2) != 1 {
+                return 206;
+              }
+              return 0;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// 認証済みの応答（stratum 0・参照 ID がコード）を、要求 A に対応する形で作る。
+fn kod_wire(req: &Bytes, code: &String, new_cookies: &List<Bytes>) -> Bytes
+  intent "要求に対応する認証済みの KoD の応答"
+  requires none
+  ensures none
+  effects none
+{
+  let req_pkt = decode_packet(&req.slice(0, 48).unwrap_or(Bytes.new())).unwrap_or(new_packet(0, 3, 0, 0, 0, 0, 0, Bytes.new(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0)));
+  let base = new_packet(0, 4, 0, 6, 0 - 20, 0, 0, code.as_bytes(), new_ntp_time(0, 0), req_pkt.xmit_ts.clone(), new_ntp_time(0, 0), new_ntp_time(0, 0));
+  return build_nts_response(&base, &uid_a(), &new_cookies, &s2c_key(), &hx("99887766554433221100ffeeddccbbaa"), 1232).unwrap_or(Bytes.new());
+}
+
+fn kod_case(code: String, want_disabled: Bool, want_interval: Int) -> Int
+  intent "認証済みの KoD を 1 件受けたときの、種別・無効の印・間隔・以後の要求の作成を確かめる（0 か失敗の印）"
+  requires none
+  ensures none
+  effects none
+{
+  match ready_client() {
+    None => {
+      return 1;
+    }
+    Some(cli0) => {
+      match prepare_nts_request(&cli0, 1000000000, t1_utc(), 123, &uid_a(), &hx("1234567890abcdef1234567890abcdef")) {
+        Err(e) => {
+          return 2;
+        }
+        Ok((cli_a, req_a)) => {
+          let wire = kod_wire(&req_a, &code, &List.new());
+          let (c1, r1) = on_nts_response(&cli_a, &wire, 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+          if nts_reply_kind(&r1) != 4 {
+            return 3;
+          }
+          if c1.disabled != want_disabled || c1.interval_s != want_interval || c1.pending.is_some() {
+            return 4;
+          }
+          // 無効にした時刻源へは、要求を作らない。
+          match prepare_nts_request(&c1, 2000000000, t1_utc() + 1000000000, 124, &uid_a(), &hx("1234567890abcdef1234567890abcdef")) {
+            Ok(p) => {
+              if want_disabled {
+                return 5;
+              }
+            }
+            Err(e) => {
+              if want_disabled && nts_client_error_code(&e) != 4 {
+                return 6;
+              }
+              if !want_disabled {
+                return 7;
+              }
+            }
+          }
+          return 0;
+        }
+      }
+    }
+  }
+}
+
+pub fn group3() -> Int
+  intent "認証済みの KoD（RATE は間隔 2 倍・DENY と RSTR は無効化）と、測定で間隔が 64 に戻ること"
+  requires none
+  ensures none
+  effects none
+{
+  if kod_case("RATE", false, 128) != 0 {
+    return 301;
+  }
+  if kod_case("DENY", true, 64) != 0 {
+    return 302;
+  }
+  if kod_case("RSTR", true, 64) != 0 {
+    return 303;
+  }
+  // 有効な測定で、間隔が 64 に戻る: RATE（128）の後に、別の要求の正しい応答を受ける。
+  match ready_client() {
+    None => {
+      return 307;
+    }
+    Some(cli0) => {
+      match prepare_nts_request(&cli0, 1000000000, t1_utc(), 123, &uid_a(), &hx("1234567890abcdef1234567890abcdef")) {
+        Err(e) => {
+          return 308;
+        }
+        Ok((cli_a, req_a)) => {
+          let (c1, r1) = on_nts_response(&cli_a, &kod_wire(&req_a, &"RATE", &List.new()), 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+          if c1.interval_s != 128 {
+            return 309;
+          }
+          match prepare_nts_request(&c1, 3000000000, t1_utc() + 3000000000, 124, &uid_b(), &hx("1234567890abcdef1234567890abcdef")) {
+            Err(e) => {
+              return 310;
+            }
+            Ok((c2, req_b)) => {
+              match ring() {
+                None => {
+                  return 311;
+                }
+                Some(rg) => {
+                  let cfg = default_server_config(t1_utc());
+                  let resp = answer_nts(&cfg, &rg, &req_b, t1_utc() + 3005000000, t1_utc() + 3006000000, &hx("99887766554433221100ffeeddccbbaa"), &nonces8()).unwrap_or(Bytes.new());
+                  let (c3, r3) = on_nts_response(&c2, &resp, 3012000000, t1_utc() + 3012000000, 1780272000, 500000000);
+                  if nts_reply_kind(&r3) != 1 || c3.interval_s != 64 {
+                    return 312;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // 未知のコードの stratum 0 は、KoD として扱わず棄却する（bad_packet）。
+  match ready_client() {
+    None => {
+      return 304;
+    }
+    Some(cli0) => {
+      match prepare_nts_request(&cli0, 1000000000, t1_utc(), 123, &uid_a(), &hx("1234567890abcdef1234567890abcdef")) {
+        Err(e) => {
+          return 305;
+        }
+        Ok((cli_a, req_a)) => {
+          let wire = kod_wire(&req_a, &"XXXX", &List.new());
+          let (c1, r1) = on_nts_response(&cli_a, &wire, 1012000000, t1_utc() + 12000000, 1780272000, 500000000);
+          if nts_reply_kind(&r1) != 3 || nts_reply_code(&r1) != nts_reason_bad_packet() || c1.disabled {
+            return 306;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "PR #6 の P2 修正の試験を実行する（0 か最初に落ちた番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  return group3();
+}

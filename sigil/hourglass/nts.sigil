@@ -286,6 +286,10 @@ fn scan_nts_packet(wire: &Bytes) -> Result<ScannedNts, NtsPacketError>
       if auth_pos >= 0 {
         return Err(NtsPacketError.BadExtensionFormat);
       }
+      // Authenticator は最後の拡張フィールドでなければならない（後ろの拡張は認証の外で読まれるため拒否する）。
+      if pos + flen != n {
+        return Err(NtsPacketError.BadExtensionFormat);
+      }
       auth_pos = pos;
       auth_len = flen;
     }
@@ -356,6 +360,28 @@ pub struct VerifiedNtsResponse {
   unique_id: Bytes,
   new_cookies: List<Bytes>,
   is_ntsn: Bool,
+}
+
+// 認証の前に、応答が未処理の要求に対応するか（T1・Unique ID）を調べるための、走査だけの結果。内容は認証されていない。
+pub struct PeekedNts {
+  packet: Packet,
+  unique_id: Bytes,
+}
+
+pub fn peek_nts_response(wire: &Bytes) -> Result<PeekedNts, NtsPacketError>
+  intent "応答の基本パケットと Unique ID を、認証の前に走査して返す（認証されていない値。要求との対応の確認だけに使う）"
+  requires none
+  ensures none
+  effects none
+{
+  let sc = scan_nts_packet(&wire)?;
+  if sc.base_pkt.mode != 4 {
+    return Err(NtsPacketError.BadBasePacket);
+  }
+  if sc.unique_id.is_none() {
+    return Err(NtsPacketError.MissingUniqueId);
+  }
+  return Ok(PeekedNts { packet: sc.base_pkt, unique_id: sc.unique_id.unwrap_or(Bytes.new()) });
 }
 
 // 応答パケットを検証する。平文 NTP 応答（Authenticator なし）は必ず拒否する。

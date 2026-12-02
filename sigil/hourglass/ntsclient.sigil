@@ -14,9 +14,11 @@ use hourglass.ntptime.ntp_to_unix_ns;
 use hourglass.ntptime.unix_ns_to_ntp;
 use hourglass.nts.NtsPacketError;
 use hourglass.nts.build_nts_request;
+use hourglass.nts.peek_nts_response;
 use hourglass.nts.verify_nts_response;
 use hourglass.ntske.NtsKeResult;
 use hourglass.packet.NtpTime;
+use hourglass.packet.kod_code;
 use hourglass.packet.matches_request;
 use hourglass.packet.new_ntp_time;
 use hourglass.packet.new_packet;
@@ -87,6 +89,10 @@ pub struct NtsClient {
   pending: Option<NtsPending>,
   ntp_host: String,
   ntp_port: Int,
+  // 認証済みの KoD `DENY`・`RSTR` を受けた時刻源は無効（要求を作らない）。
+  disabled: Bool,
+  // ポーリング間隔（秒）。認証済みの `RATE` で 2 倍（上限 1,024）、有効な測定で 64 に戻る。呼び出し側がこの間隔より早く送らない。
+  interval_s: Int,
 }
 
 pub fn nts_client_new(default_host: String, default_port: Int) -> NtsClient
@@ -95,7 +101,7 @@ pub fn nts_client_new(default_host: String, default_port: Int) -> NtsClient
   ensures none
   effects none
 {
-  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: default_host, ntp_port: default_port };
+  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: default_host, ntp_port: default_port, disabled: false, interval_s: 64 };
 }
 
 pub fn can_run_ntske(c: &NtsClient, now_mono_ns: Int) -> Bool
@@ -119,7 +125,7 @@ pub fn on_ntske_succeeded(c: &NtsClient, c2s: &Secret, s2c: &Secret, res: &NtsKe
     cks.push(res.cookies.get(i).map(|x| x.clone()).unwrap_or(Bytes.new()));
     i = i + 1;
   }
-  return NtsClient { c2s: Some(c2s.expose()), s2c: Some(s2c.expose()), cookies: cks, need_ntske: false, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: res.ntp_host.clone(), ntp_port: res.ntp_port };
+  return NtsClient { c2s: Some(c2s.expose()), s2c: Some(s2c.expose()), cookies: cks, need_ntske: false, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: res.ntp_host.clone(), ntp_port: res.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
 }
 
 pub fn on_ntske_failed(c: &NtsClient, now_mono_ns: Int) -> NtsClient
@@ -133,7 +139,7 @@ pub fn on_ntske_failed(c: &NtsClient, now_mono_ns: Int) -> NtsClient
   if next_b > ntske_backoff_max_s() {
     next_b = ntske_backoff_max_s();
   }
-  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: true, ntske_backoff_s: next_b, next_ntske_mono_ns: now_mono_ns + wait_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: true, ntske_backoff_s: next_b, next_ntske_mono_ns: now_mono_ns + wait_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
 }
 
 // 送信後に残る cookie 数に応じて、付与すべき Cookie Placeholder の数を決める。
@@ -161,18 +167,21 @@ pub enum NtsClientError {
   NeedNtsKe,
   AlreadyPending,
   BadRequestParams,
+  // 認証済みの `DENY`・`RSTR` で無効にした時刻源。
+  Disabled,
 }
 
 pub fn nts_client_error_code(e: &NtsClientError) -> Int
   intent "NtsClientError の種別番号を返す"
   requires none
-  ensures 1 <= result && result <= 3
+  ensures 1 <= result && result <= 4
   effects none
 {
   return match e {
     NtsClientError.NeedNtsKe => 1,
     NtsClientError.AlreadyPending => 2,
     NtsClientError.BadRequestParams => 3,
+    NtsClientError.Disabled => 4,
   };
 }
 
@@ -196,6 +205,9 @@ pub fn prepare_nts_request(c: &NtsClient, now_mono_ns: Int, t1_utc_ns: Int, nonc
   ensures none
   effects none
 {
+  if c.disabled {
+    return Err(NtsClientError.Disabled);
+  }
   if c.need_ntske || c.cookies.len() == 0 || c.c2s.is_none() || c.s2c.is_none() {
     return Err(NtsClientError.NeedNtsKe);
   }
@@ -229,7 +241,7 @@ pub fn prepare_nts_request(c: &NtsClient, now_mono_ns: Int, t1_utc_ns: Int, nonc
   let c2s_sec = Secret.from_bytes(c.c2s.clone().unwrap_or(Bytes.new()));
   let wire = build_nts_request(&pkt, &unique_id, &used_cookie, ph_count, &c2s_sec, &aead_nonce16).map_err(|e| NtsClientError.BadRequestParams)?;
 
-  let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: rest_cookies, need_ntske: false, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: Some(NtsPending { t1: t1, unique_id: unique_id.clone(), deadline_mono_ns: now_mono_ns + nts_reply_timeout_ns() }), ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+  let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: rest_cookies, need_ntske: false, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: Some(NtsPending { t1: t1, unique_id: unique_id.clone(), deadline_mono_ns: now_mono_ns + nts_reply_timeout_ns() }), ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
   return Ok((next_c, wire));
 }
 
@@ -237,6 +249,8 @@ pub enum NtsReply {
   Measured(Measurement, Int, Int),
   NeedNtsKe(Int),
   Rejected(Int),
+  // 認証済みの KoD（`RATE`・`DENY`・`RSTR`。stratum 0）。コードを持つ。RATE は間隔を 2 倍に、DENY・RSTR は時刻源を無効にする。
+  Kod(String),
 }
 
 // 拒否・再実行理由コード
@@ -304,15 +318,16 @@ pub fn nts_reason_bad_packet() -> Int
 }
 
 pub fn nts_reply_kind(r: &NtsReply) -> Int
-  intent "NtsReply の種別（1=Measured, 2=NeedNtsKe, 3=Rejected）"
+  intent "NtsReply の種別（1=Measured, 2=NeedNtsKe, 3=Rejected, 4=Kod）"
   requires none
-  ensures 1 <= result && result <= 3
+  ensures 1 <= result && result <= 4
   effects none
 {
   return match r {
     NtsReply.Measured(m, l, s) => 1,
     NtsReply.NeedNtsKe(code) => 2,
     NtsReply.Rejected(code) => 3,
+    NtsReply.Kod(k) => 4,
   };
 }
 
@@ -326,7 +341,33 @@ pub fn nts_reply_code(r: &NtsReply) -> Int
     NtsReply.Measured(m, l, s) => 0,
     NtsReply.NeedNtsKe(code) => code,
     NtsReply.Rejected(code) => code,
+    NtsReply.Kod(k) => 0,
   };
+}
+
+fn doubled_interval(v: Int) -> Int
+  intent "ポーリング間隔を 2 倍にする（64 以上 1,024 以下）"
+  requires none
+  ensures 64 <= result && result <= 1024
+  effects none
+{
+  let d = v * 2;
+  if d > 1024 {
+    return 1024;
+  }
+  if d < 64 {
+    return 64;
+  }
+  return d;
+}
+
+fn with_interval(c: &NtsClient, interval_s: Int, disabled: Bool) -> NtsClient
+  intent "ポーリング間隔と無効の印を変えた複製"
+  requires none
+  ensures none
+  effects none
+{
+  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: c.need_ntske, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: c.pending.clone(), ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: disabled, interval_s: interval_s };
 }
 
 fn trigger_ntske(c: &NtsClient) -> NtsClient
@@ -335,7 +376,7 @@ fn trigger_ntske(c: &NtsClient) -> NtsClient
   ensures none
   effects none
 {
-  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
 }
 
 pub fn on_nts_timeout(c: &NtsClient, now_mono_ns: Int) -> NtsClient
@@ -348,7 +389,20 @@ pub fn on_nts_timeout(c: &NtsClient, now_mono_ns: Int) -> NtsClient
   if c.cookies.len() == 0 {
     need = true;
   }
-  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: need, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: need, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
+}
+
+// 応答（認証の前の走査）が、未処理の要求の T1 と Unique ID に対応するか。
+fn answers_pending(wire: &Bytes, pend: &NtsPending) -> Bool
+  intent "認証されていない応答が、未処理の要求と T1・Unique ID の両方で一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return match peek_nts_response(&wire) {
+    Ok(pk) => matches_request(&pk.packet, &pend.t1) && ct_eq(&pk.unique_id, &pend.unique_id),
+    Err(e) => false,
+  };
 }
 
 // 受信した NTS 応答を検証し、クライアント状態を更新する。
@@ -373,9 +427,23 @@ pub fn on_nts_response(c: &NtsClient, wire: &Bytes, now_mono_ns: Int, t4_utc_ns:
   let s2c_sec = Secret.from_bytes(c.s2c.clone().unwrap_or(Bytes.new()));
   match verify_nts_response(&wire, &s2c_sec) {
     Err(err) => {
+      // 認証子の不正は、未処理の要求（T1・Unique ID）に対応する応答のときだけ、鍵と cookie を捨てて NTS-KE を再実行する。
+      // 対応しない応答（偽装・古い応答）は、状態を変えずに棄却する。
+      let mut auth_failed = false;
+      match err {
+        NtsPacketError.AuthFailed => {
+          auth_failed = true;
+        }
+        _ => {}
+      }
+      if auth_failed {
+        if answers_pending(&wire, &pend) {
+          return (trigger_ntske(&c), NtsReply.NeedNtsKe(nts_reason_auth_failed()));
+        }
+        return (c.clone(), NtsReply.Rejected(nts_reason_replay_or_unmatched()));
+      }
       return match err {
         NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_plaintext_downgrade())),
-        NtsPacketError.AuthFailed => (trigger_ntske(&c), NtsReply.NeedNtsKe(nts_reason_auth_failed())),
         _ => (c.clone(), NtsReply.Rejected(nts_reason_bad_packet())),
       };
     }
@@ -399,10 +467,24 @@ pub fn on_nts_response(c: &NtsClient, wire: &Bytes, now_mono_ns: Int, t4_utc_ns:
       if next_cookies.len() == 0 {
         need_ke = true;
       }
-      let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: next_cookies, need_ntske: need_ke, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+      let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: next_cookies, need_ntske: need_ke, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port, disabled: c.disabled, interval_s: c.interval_s };
 
       // NTP 測定の検証
       let resp = vr.packet;
+      // 認証済みの KoD（stratum 0）: RATE は間隔を 2 倍に、DENY・RSTR は時刻源を無効にする。
+      if resp.stratum == 0 {
+        match kod_code(&resp) {
+          Some(code) => {
+            if code == "RATE" {
+              return (with_interval(&next_c, doubled_interval(next_c.interval_s), false), NtsReply.Kod(code));
+            }
+            if code == "DENY" || code == "RSTR" {
+              return (with_interval(&next_c, next_c.interval_s, true), NtsReply.Kod(code));
+            }
+          }
+          None => {}
+        }
+      }
       if resp.li == 3 || resp.stratum < 1 || resp.stratum > 15 || is_zero(&resp.recv_ts) || is_zero(&resp.xmit_ts) {
         return (next_c, NtsReply.Rejected(nts_reason_bad_packet()));
       }
@@ -420,7 +502,7 @@ pub fn on_nts_response(c: &NtsClient, wire: &Bytes, now_mono_ns: Int, t4_utc_ns:
       }
       let smp = new_sample(t1_r.unwrap_or(0), t2_r.unwrap_or(0), t3_r.unwrap_or(0), t4_utc_ns, rd_r.unwrap_or(0), disp_r.unwrap_or(0), prec_r.unwrap_or(0));
       return match measure(&smp, max_delay_ns) {
-        Ok(m) => (next_c, NtsReply.Measured(m, resp.li, resp.stratum)),
+        Ok(m) => (with_interval(&next_c, 64, next_c.disabled), NtsReply.Measured(m, resp.li, resp.stratum)),
         Err(e) => (next_c, NtsReply.Rejected(nts_reason_bad_packet())),
       };
     }

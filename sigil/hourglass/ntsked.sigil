@@ -63,7 +63,7 @@ pub fn main(args: List<String>) -> Int
   intent "NTS-KE サーバーを起動する"
   requires none
   ensures none
-  effects env, net.server, random, task.suspend
+  effects clock, env, net.server, random, task.spawn, task.suspend
 {
   let mut host = env.get(&"HOURGLASS_NTSKE_HOST").unwrap_or("");
   if host == "" {

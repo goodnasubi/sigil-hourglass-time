@@ -8,6 +8,7 @@ module hourtest.hosttest
 
 use hourglass.hostclock.Authority;
 use hourglass.hostclock.Phase;
+use hourglass.hostclock.custom_policy;
 use hourglass.hostclock.default_policy;
 use hourglass.hostclock.discontinuity;
 use hourglass.hostclock.drift_ppb;
@@ -124,6 +125,21 @@ pub fn group1b() -> Int
   // 100 ms ずれ（ローカルが先）を 64 秒で解消する速さは約 -1.56e6 ppb だが、上限 500 ppm で打ち切る。
   if slew_rate(&p, 100 * ms()) != 0 - 500000 || slew_rate(&p, 0 - 100 * ms()) != 500000 {
     return 111;
+  }
+  // 大きなしきい値（20 秒）の方針でも、10 秒のずれ（ローカルが先）は、桁あふれせず -500 ppm（遅くする向き）になる。
+  let big = custom_policy(20 * sec(), 500000, 64 * sec());
+  if !policy_ok(&big) || slew_rate(&big, 10 * sec()) != 0 - 500000 || slew_rate(&big, 0 - 10 * sec()) != 500000 {
+    return 129;
+  }
+  if plan_code(&plan(&big, &Authority.Corrector, &Phase.InService, 10 * sec())) != 2 {
+    return 130;
+  }
+  // 飽和の境界: 64 秒 × 500 ppm = 32 ms（これ以上は上限）。32 ms の 1 ns 手前は上限未満。
+  if slew_rate(&p, 32 * ms()) != 0 - 500000 || slew_rate(&p, 32 * ms() - 1) <= 0 - 500000 {
+    return 131;
+  }
+  if policy_ok(&custom_policy(ms(), 500000, 3601 * sec())) {
+    return 132;
   }
   // 小さなずれは打ち切らない: 1 ms（ローカルが先）は 64 秒で解消 → -15625 ppb。
   if slew_rate(&p, ms()) != 0 - 15625 {
@@ -505,19 +521,27 @@ pub fn group5b() -> Int
   let m0 = 100 * sec();
   let (b1, o1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), Some(100000), m0, &ts);
   // 110 秒で読む（保持）→ 105 秒で読む: 後退なので供給しない。
-  let (b2, s2) = read(&b1, m0 + 10 * sec(), 0);
+  let (b2, s2, l2) = read(&b1, m0 + 10 * sec(), 0, &ts);
   match s2 {
     Supply.Available(iv) => {}
     Supply.NotAvailable(u) => {
       return 521;
     }
   }
-  let (b3, s3) = read(&b2, m0 + 5 * sec(), 0);
+  let (b3, s3, l3) = read(&b2, m0 + 5 * sec(), 0, &ts);
   match s3 {
     Supply.Available(iv) => {
       return 522;
     }
     Supply.NotAvailable(u) => {}
+  }
+  // 後退を検出した読み取りは、観測器の信頼も取り消す（ERROR のログが 1 行出る）。その後に 150 ms・450 ms の測定が来ても、回復の条件を満たすまで供給しない。
+  if l3 == "" || l2 != "" {
+    return 524;
+  }
+  let (b4, o4) = on_measurement(&b3, 150 * ms(), 450 * ms(), utc_at(m0 + 20 * sec()), Some(100000), m0 + 20 * sec(), &ts);
+  if o4.trusted || process_state(&b4, m0 + 20 * sec(), 0) != 1 {
+    return 525;
   }
   // 状態を保存しない読み取りでは、後退を検出できない（これが read を使う理由）。
   match gated_supply(&b1, m0 + 5 * sec(), 0) {

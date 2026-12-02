@@ -53,13 +53,23 @@ pub fn enabled_policy() -> Policy
   return Policy { enabled: true, step_threshold_ns: 128000000, max_slew_ppb: 500000, slew_window_ns: 64000000000 };
 }
 
-pub fn policy_ok(p: &Policy) -> Bool
-  intent "方針の値の検査（slew の速さは 0 以上 500 ppm 以下、しきい値と目標の長さは正）"
+// 補正を有効にした方針を、値を指定して作る（試験・設定用。値は policy_ok で検査する）。
+pub fn custom_policy(step_threshold_ns: Int, max_slew_ppb: Int, slew_window_ns: Int) -> Policy
+  intent "補正を有効にした方針を、しきい値・slew の上限・目標の長さを指定して作る"
   requires none
   ensures none
   effects none
 {
-  return p.step_threshold_ns > 0 && p.slew_window_ns > 0 && p.max_slew_ppb >= 0 && p.max_slew_ppb <= 500000;
+  return Policy { enabled: true, step_threshold_ns: step_threshold_ns, max_slew_ppb: max_slew_ppb, slew_window_ns: slew_window_ns };
+}
+
+pub fn policy_ok(p: &Policy) -> Bool
+  intent "方針の値の検査（slew の速さは 0 以上 500 ppm 以下、しきい値は正、解消の目標の長さは 1 ナノ秒以上 1 時間以下）"
+  requires none
+  ensures none
+  effects none
+{
+  return p.step_threshold_ns > 0 && p.slew_window_ns > 0 && p.slew_window_ns <= 3600000000000 && p.max_slew_ppb >= 0 && p.max_slew_ppb <= 500000;
 }
 
 pub enum Plan {
@@ -136,19 +146,21 @@ pub fn plan(p: &Policy, a: &Authority, ph: &Phase, offset_ns: Int) -> Plan
 
 // ずれを目標の長さで解消する速さ（符号は補正の向き: ローカルが先なら遅くする）。上限で打ち切る。
 pub fn slew_rate(p: &Policy, offset_ns: Int) -> Int
-  intent "slew の速さ（10 億分の 1）。上限 max_slew_ppb で打ち切る"
+  intent "slew の速さ（10 億分の 1）。上限 max_slew_ppb で打ち切る（乗算の前に飽和を判定し、桁あふれしない）"
   requires none
   ensures none
   effects none
 {
-  let want = (0 - offset_ns) * 1000000000 / p.slew_window_ns;
-  if want > p.max_slew_ppb {
-    return p.max_slew_ppb;
-  }
-  if want < 0 - p.max_slew_ppb {
+  // この大きさ以上のずれは、速さが上限に達する（window × 上限 / 10^9）。先に判定すれば、下の乗算は 64 ビットに収まる
+  // （policy_ok の範囲: window ≤ 1 時間、上限 ≤ 500 ppm なので、saturation ≤ 1.8 秒、× 10^9 ≤ 1.8e18）。
+  let saturation = p.slew_window_ns * p.max_slew_ppb / 1000000000;
+  if offset_ns >= saturation {
     return 0 - p.max_slew_ppb;
   }
-  return want;
+  if offset_ns <= 0 - saturation {
+    return p.max_slew_ppb;
+  }
+  return (0 - offset_ns) * 1000000000 / p.slew_window_ns;
 }
 
 // slew 中に、単調時計で elapsed_ns 進む間の壁時計の進み（ナノ秒）。速さの下限が -500 ppm なので常に正（後退しない）。

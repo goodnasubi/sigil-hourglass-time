@@ -17,6 +17,7 @@ use hourglass.state.Clock;
 use hourglass.state.Event;
 use hourglass.state.apply;
 use hourglass.state.new_clock;
+use hourglass.state.sync_state_code;
 use hourglass.state.tick;
 use hourglass.supply.Supply;
 use hourglass.supply.Unavailable;
@@ -49,15 +50,25 @@ pub fn start(b: &Boot) -> Boot
 }
 
 // 読み取りのたびに、時計の `tick` の結果を保持して返す（単調時計の後退を、次の読み取りで検出するため）。呼び出し側は、返った Boot を次の読み取りに渡す。
-pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int) -> (Boot, Supply)
-  intent "時計を tick して保持し、検証用の時刻の供給を返す（状態を保存する読み取り）"
+// 読み取りで時計が未同期に落ちた（単調時計の後退・ホールドオーバーの上限）ときは、観測器の信頼も取り消す（ERROR）ので、
+// 回復は有効な測定が 3 回連続するまで供給を再開しない。3 つ目の値は、そのときの ERROR のログ 1 行（なければ空）。
+pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int, ts: &String) -> (Boot, Supply, String)
+  intent "時計を tick して保持し、検証用の時刻の供給を返す（状態を保存する読み取り。不連続を観測器へ伝える）"
   requires none
   ensures none
   effects none
 {
-  let nb = Boot { started: b.started, clock: tick(&b.clock, mono_now), observer: b.observer.clone() };
+  let ticked = tick(&b.clock, mono_now);
+  let mut ob = b.observer.clone();
+  let mut log = "";
+  if sync_state_code(&b.clock.state) != 0 && sync_state_code(&ticked.state) == 0 {
+    let o = observe(&b.observer, &Obs.Revoked, &ts);
+    ob = o.next.clone();
+    log = o.log.clone();
+  }
+  let nb = Boot { started: b.started, clock: ticked, observer: ob };
   let s = gated_supply(&nb, mono_now, read_error_ns);
-  return (nb, s);
+  return (nb, s, log);
 }
 
 // 公開する状態: 0 未起動・1 起動済み（時刻は未準備）・2 時刻準備完了。この関数と gated_supply は状態を保存しない（試験・単発の確認用）。運用では read を使い、返った Boot を保持する。

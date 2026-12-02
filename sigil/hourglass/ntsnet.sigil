@@ -532,29 +532,66 @@ pub fn nts_ask_once(c: &NtsClient, host: &String, port: Int, wait_ms: Int, pivot
               return (on_nts_timeout(&sent, now), NtsReply.Rejected(nts_reason_bad_packet()));
             }
           }
-          let got = task.timeout(wait_ms, || cl.recv_from(1232));
-          let now2 = clock.monotonic_nanos().unwrap_or(0);
-          let utc2 = receive_utc_ns(utc, now2 - now);
-          match got {
-            Some(r) => {
-              match r {
-                Ok((data, h, pt)) => {
-                  let (c2, rep) = on_nts_response(&sent, &data, now2, utc2, pivot_secs, max_delay_ns);
-                  return match rep {
-                    NtsReply.Measured(m, l, s) => (c2, NtsReply.Measured(widen_bound(&m, 1000000000), l, s)),
-                    NtsReply.NeedNtsKe(code) => (c2, NtsReply.NeedNtsKe(code)),
-                    NtsReply.Rejected(code) => (c2, NtsReply.Rejected(code)),
-                  };
-                }
-                Err(e) => {
-                  return (on_nts_timeout(&sent, now2), NtsReply.Rejected(nts_reason_expired()));
+          let deadline = now + wait_ms * 1000000;
+          let mut last_reject = nts_reason_expired();
+          let mut tries = 0;
+          while tries < 64 {
+            let cur = clock.monotonic_nanos().unwrap_or(0);
+            if cur >= deadline {
+              return (on_nts_timeout(&sent, cur), NtsReply.Rejected(last_reject));
+            }
+            let rem_ns = deadline - cur;
+            let mut rem_ms = (rem_ns + 999999) / 1000000;
+            if rem_ms < 1 {
+              rem_ms = 1;
+            }
+            let got = task.timeout(rem_ms, || cl.recv_from(1232));
+            let now2 = clock.monotonic_nanos().unwrap_or(0);
+            let utc2 = receive_utc_ns(utc, now2 - now);
+            match got {
+              Some(r) => {
+                match r {
+                  Ok((data, h, pt)) => {
+                    if h != host.clone() || pt != port {
+                      tries = tries + 1;
+                    } else {
+                      let (c2, rep) = on_nts_response(&sent, &data, now2, utc2, pivot_secs, max_delay_ns);
+                      match rep {
+                        NtsReply.Measured(m, l, s) => {
+                          return (c2, NtsReply.Measured(widen_bound(&m, 1000000000), l, s));
+                        }
+                        NtsReply.NeedNtsKe(code) => {
+                          return (c2, NtsReply.NeedNtsKe(code));
+                        }
+                        NtsReply.Rejected(code) => {
+                          if c2.pending.is_none() {
+                            return (c2, NtsReply.Rejected(code));
+                          }
+                          last_reject = code;
+                          tries = tries + 1;
+                        }
+                      }
+                    }
+                  }
+                  Err(e) => {
+                    match e {
+                      UdpReceiveError.DatagramTooLarge => {
+                        tries = tries + 1;
+                      }
+                      _ => {
+                        return (on_nts_timeout(&sent, now2), NtsReply.Rejected(last_reject));
+                      }
+                    }
+                  }
                 }
               }
-            }
-            None => {
-              return (on_nts_timeout(&sent, now2), NtsReply.Rejected(nts_reason_expired()));
+              None => {
+                return (on_nts_timeout(&sent, now2), NtsReply.Rejected(last_reject));
+              }
             }
           }
+          let now_end = clock.monotonic_nanos().unwrap_or(0);
+          return (on_nts_timeout(&sent, now_end), NtsReply.Rejected(last_reject));
         }
         Err(e) => {
           return (on_nts_timeout(&sent, now), NtsReply.Rejected(nts_reason_bad_packet()));

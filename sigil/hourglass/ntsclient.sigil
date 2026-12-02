@@ -200,7 +200,10 @@ pub fn prepare_nts_request(c: &NtsClient, now_mono_ns: Int, t1_utc_ns: Int, nonc
     return Err(NtsClientError.NeedNtsKe);
   }
   if c.pending.is_some() {
-    return Err(NtsClientError.AlreadyPending);
+    let pend = c.pending.clone().unwrap_or(NtsPending { t1: new_ntp_time(0, 0), unique_id: Bytes.new(), deadline_mono_ns: 0 });
+    if now_mono_ns <= pend.deadline_mono_ns {
+      return Err(NtsClientError.AlreadyPending);
+    }
   }
   if nonce10 < 0 || nonce10 > 1023 || unique_id.byte_len() < 32 || aead_nonce16.byte_len() != 16 {
     return Err(NtsClientError.BadRequestParams);

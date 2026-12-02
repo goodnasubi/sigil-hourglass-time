@@ -576,6 +576,24 @@ fn group5() -> Int
                   if nts_reply_kind(&rep_plain) != 3 || nts_reply_code(&rep_plain) != nts_reason_plaintext_downgrade() {
                     return 509;
                   }
+                  // 517: 拒否後の期限内（deadline_mono_ns == 6000000000）は AlreadyPending (2) を返す
+                  match prepare_nts_request(&cli_plain, 6000000000, t1_utc + 5000000000, 124, &uid1, &req_nonce) {
+                    Ok(p) => {
+                      return 517;
+                    }
+                    Err(e) => {
+                      if nts_client_error_code(&e) != 2 {
+                        return 517;
+                      }
+                    }
+                  }
+                  // 518: 期限（deadline_mono_ns）を過ぎた pending は prepare_nts_request で置き換え可能
+                  match prepare_nts_request(&cli_plain, 6000000001, t1_utc + 5000000001, 125, &uid1, &req_nonce) {
+                    Err(e) => {
+                      return 518;
+                    }
+                    Ok(p) => {}
+                  }
                   // 510: サーバーは平文 NTPv4 要求に応答しない
                   let plain_req = encode_packet(&new_packet(0, 3, 0, 6, 0, 0, 0, hx("00000000"), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0))).unwrap_or(Bytes.new());
                   if answer_nts(&cfg, &ring, &plain_req, rx_utc, tx_utc, &resp_nonce, &nonces).is_some() {

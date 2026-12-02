@@ -97,6 +97,8 @@ MUTATIONS = [
     ("hourglass/observe.sigil", "let z = days + 719468;", "let z = days + 719467;", "暦の換算（1970-01-01 起点）"),
     ("hourglass/observe.sigil", "out.extend(&pad(v % 1000000000, 9));", "out.extend(&pad(v % 1000000000, 8));", "ゲージの値は秒の小数 9 桁"),
     ("hourglass/observe.sigil", "  if o.state != 3 {\n    line = log_line(&ts, \"ERROR\", reason, msg, None, None);", "  if true {\n    line = log_line(&ts, \"ERROR\", reason, msg, None, None);", "同じ ERROR の行を繰り返さない"),
+    ("hourglass/observe.sigil", "    if o.state == 3 {\n      return Observation { next: Observer { state: 3, good_streak: 0 }, log: \"\", offset_ns: Some(offset)", "    if false {\n      return Observation { next: Observer { state: 3, good_streak: 0 }, log: \"\", offset_ns: Some(offset)", "ERROR は回復の条件を満たすまで、WARN の分岐でも解除しない"),
+    ("hourglass/readiness.sigil", "clock: tick(&b.clock, mono_now), observer: b.observer.clone() };", "clock: b.clock.clone(), observer: b.observer.clone() };", "読み取りで時計の tick を保持する（単調時計の後退の検出）"),
     ("hourglass/readiness.sigil", "  if !trusted(&b.observer) {\n    return Supply.NotAvailable(Unavailable.QualityUnknown);", "  if false {\n    return Supply.NotAvailable(Unavailable.QualityUnknown);", "観測器が信頼を取り消している間は供給しない"),
     ("hourglass/readiness.sigil", "return Boot { started: true, clock: new_clock(), observer: observer_new() };", "return Boot { started: true, clock: b.clock.clone(), observer: observer_new() };", "再起動後は改めて同期を確認する（以前の同期を引き継がない）"),
     ("hourglass/nts.sigil", "      if pos + flen != n {", "      if false {", "P2-2: Authenticator の後ろの拡張を拒否する"),

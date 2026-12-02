@@ -338,6 +338,10 @@ fn measured(o: &Observer, offset: Int, bound: Int, ts: &String) -> Observation
   let off = abs(offset);
   let good = off < recover_offset_ns() && bound <= recover_bound_ns();
   if off >= warn_offset_ns() {
+    // ERROR は、回復の条件（有効な測定が 3 回連続）を満たすまで解除しない。WARN の分岐を通っても供給を再開しない。
+    if o.state == 3 {
+      return Observation { next: Observer { state: 3, good_streak: 0 }, log: "", offset_ns: Some(offset), bound_ns: Some(bound), trusted: false };
+    }
     let next = Observer { state: 2, good_streak: 0 };
     let mut line = "";
     if o.state != 2 {

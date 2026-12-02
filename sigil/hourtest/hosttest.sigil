@@ -34,6 +34,7 @@ use hourglass.readiness.on_lost;
 use hourglass.readiness.on_measurement;
 use hourglass.readiness.on_revoked;
 use hourglass.readiness.process_state;
+use hourglass.readiness.read;
 use hourglass.readiness.start;
 use hourglass.supply.Supply;
 use hourglass.supply.cert_valid;
@@ -463,10 +464,50 @@ pub fn group5() -> Int
   if process_state(&b4, m0 + 2 * sec(), 0) != 2 {
     return 508;
   }
+  // 取り消し（ERROR）のあと、100 ms 以上のずれ・誤差上限 450 ms の測定が来ても、回復の条件を満たすまで供給しない（ERROR を WARN で解除しない）。
+  let (b6, o6) = on_revoked(&b4, m0 + 3 * sec(), &ts);
+  let (b7, o7) = on_measurement(&b6, 150 * ms(), 450 * ms(), utc_at(m0 + 4 * sec()), Some(500000), m0 + 4 * sec(), &ts);
+  if o7.trusted || o7.log != "" || process_state(&b7, m0 + 4 * sec(), 0) != 1 {
+    return 511;
+  }
   // 信頼の取り消し: 時刻は未準備に。観測器が ERROR で、回復の 3 回連続まで供給しない。
   let (b5, o5) = on_revoked(&b4, m0 + 3 * sec(), &ts);
   if process_state(&b5, m0 + 3 * sec(), 0) != 1 || o5.trusted {
     return 509;
+  }
+  return 0;
+}
+
+pub fn group5b() -> Int
+  intent "読み取りで時計の tick を保持し、単調時計の後退を次の読み取りで検出する"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let m0 = 100 * sec();
+  let (b1, o1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), Some(100000), m0, &ts);
+  // 110 秒で読む（保持）→ 105 秒で読む: 後退なので供給しない。
+  let (b2, s2) = read(&b1, m0 + 10 * sec(), 0);
+  match s2 {
+    Supply.Available(iv) => {}
+    Supply.NotAvailable(u) => {
+      return 521;
+    }
+  }
+  let (b3, s3) = read(&b2, m0 + 5 * sec(), 0);
+  match s3 {
+    Supply.Available(iv) => {
+      return 522;
+    }
+    Supply.NotAvailable(u) => {}
+  }
+  // 状態を保存しない読み取りでは、後退を検出できない（これが read を使う理由）。
+  match gated_supply(&b1, m0 + 5 * sec(), 0) {
+    Supply.Available(iv) => {}
+    Supply.NotAvailable(u) => {
+      return 523;
+    }
   }
   return 0;
 }
@@ -652,6 +693,10 @@ pub fn run() -> Int
   let g5 = group5();
   if g5 != 0 {
     return g5;
+  }
+  let g5b = group5b();
+  if g5b != 0 {
+    return g5b;
   }
   let g6 = group6();
   if g6 != 0 {

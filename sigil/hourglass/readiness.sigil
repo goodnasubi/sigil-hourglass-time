@@ -17,6 +17,7 @@ use hourglass.state.Clock;
 use hourglass.state.Event;
 use hourglass.state.apply;
 use hourglass.state.new_clock;
+use hourglass.state.tick;
 use hourglass.supply.Supply;
 use hourglass.supply.Unavailable;
 use hourglass.supply.supply;
@@ -47,7 +48,19 @@ pub fn start(b: &Boot) -> Boot
   return Boot { started: true, clock: new_clock(), observer: observer_new() };
 }
 
-// 公開する状態: 0 未起動・1 起動済み（時刻は未準備）・2 時刻準備完了。
+// 読み取りのたびに、時計の `tick` の結果を保持して返す（単調時計の後退を、次の読み取りで検出するため）。呼び出し側は、返った Boot を次の読み取りに渡す。
+pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int) -> (Boot, Supply)
+  intent "時計を tick して保持し、検証用の時刻の供給を返す（状態を保存する読み取り）"
+  requires none
+  ensures none
+  effects none
+{
+  let nb = Boot { started: b.started, clock: tick(&b.clock, mono_now), observer: b.observer.clone() };
+  let s = gated_supply(&nb, mono_now, read_error_ns);
+  return (nb, s);
+}
+
+// 公開する状態: 0 未起動・1 起動済み（時刻は未準備）・2 時刻準備完了。この関数と gated_supply は状態を保存しない（試験・単発の確認用）。運用では read を使い、返った Boot を保持する。
 pub fn process_state(b: &Boot, mono_now: Int, read_error_ns: Int) -> Int
   intent "起動と時刻準備完了を分けた状態の番号（0 未起動・1 起動済み・2 時刻準備完了）"
   requires none

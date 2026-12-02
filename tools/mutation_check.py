@@ -87,6 +87,8 @@ MUTATIONS = [
     ("hourglass/hostclock.sigil", "      if big {\n        return Plan.Reacquire;", "      if big {\n        return Plan.Step(0 - offset_ns);", "稼働中は step しない（再取得へ）"),
     ("hourglass/hostclock.sigil", "  if want > p.max_slew_ppb {\n    return p.max_slew_ppb;", "  if want > p.max_slew_ppb {\n    return p.max_slew_ppb + 1;", "slew の速さの上限 500 ppm"),
     ("hourglass/hostclock.sigil", "return abs(wall_ns - prev_wall_ns - (mono_ns - prev_mono_ns)) > tolerance_ns;", "return abs(wall_ns - prev_wall_ns - (mono_ns - prev_mono_ns)) >= tolerance_ns;", "壁時計の不連続の許容の境界"),
+    ("hourglass/hostclock.sigil", "  return diff / secs;", "  return diff / (secs + secs);", "長い観測窓のずれの換算（桁あふれしない）"),
+    ("hourglass/hostclock.sigil", "if resolution_ns < 0 || resolution_ns > 9000000000 {", "if resolution_ns < 0 {", "分解能が大きすぎる入力は確かめられない"),
     ("hourglass/hostclock.sigil", "return abs(drift) + uncertainty <= assumed_ppb;", "return abs(drift) <= assumed_ppb;", "発振器の仮定の確認に壁時計の分解能を含める"),
     ("hourglass/observe.sigil", "if off >= warn_offset_ns() {", "if off > warn_offset_ns() {", "WARN は 100 ms 以上"),
     ("hourglass/observe.sigil", "if bound > error_bound_ns() {", "if bound >= error_bound_ns() {", "ERROR は残留誤差上限 500 ms 超"),

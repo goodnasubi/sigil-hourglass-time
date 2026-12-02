@@ -176,12 +176,22 @@ pub fn discontinuity(prev_wall_ns: Int, wall_ns: Int, prev_mono_ns: Int, mono_ns
 
 // 壁時計と単調時計の間隔から見積もる、ホスト時計の速さのずれ（10 億分の 1。壁時計が速いなら正）。
 pub fn drift_ppb(wall_dt_ns: Int, mono_dt_ns: Int) -> Int
-  intent "壁時計と単調時計の経過の差から、速さのずれ（ppb）を求める"
+  intent "壁時計と単調時計の経過の差から、速さのずれ（ppb）を求める（長い観測窓でも桁あふれしない）"
   requires 0 < mono_dt_ns
   ensures none
   effects none
 {
-  return (wall_dt_ns - mono_dt_ns) * 1000000000 / mono_dt_ns;
+  let diff = wall_dt_ns - mono_dt_ns;
+  // 差が 9 秒以内なら、diff × 10^9 が 64 ビットに収まるので、そのまま正確に求める。
+  if abs(diff) <= 9000000000 {
+    return diff * 1000000000 / mono_dt_ns;
+  }
+  // 差が大きい（長い観測窓・大きなずれ）ときは、先に単調時計を秒に割ってから求める（秒未満の端数を捨てる。相対誤差は 1 / 経過秒数）。
+  let mut secs = mono_dt_ns / 1000000000;
+  if secs < 1 {
+    secs = 1;
+  }
+  return diff / secs;
 }
 
 // 発振器の誤差の上限の仮定（ppb）が、観測したずれと壁時計の分解能を含めて成り立つか。
@@ -192,6 +202,10 @@ pub fn oscillator_assumption_holds(assumed_ppb: Int, drift: Int, resolution_ns: 
   ensures none
   effects none
 {
+  // 分解能が大きすぎる（9 秒を超える）と、換算が桁あふれするので、仮定を確かめられないとして偽にする。
+  if resolution_ns < 0 || resolution_ns > 9000000000 {
+    return false;
+  }
   let uncertainty = (resolution_ns * 1000000000 + mono_dt_ns - 1) / mono_dt_ns;
   return abs(drift) + uncertainty <= assumed_ppb;
 }

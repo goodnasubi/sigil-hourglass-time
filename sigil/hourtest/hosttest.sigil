@@ -168,6 +168,23 @@ pub fn group1b() -> Int
   if oscillator_assumption_holds(500000, 0, sec(), 600 * sec()) {
     return 122;
   }
+  // 長い観測窓（6 時間）でも桁あふれしない: 1000 ppm（21.6 秒）のずれは 1,000,000 ppb で、500 ppm の仮定を満たさない。100 ppm（2.16 秒）は 100,000 ppb で満たす。
+  if drift_ppb(21600 * sec() + 21600 * ms(), 21600 * sec()) != 1000000 {
+    return 124;
+  }
+  if oscillator_assumption_holds(500000, drift_ppb(21600 * sec() + 21600 * ms(), 21600 * sec()), sec(), 21600 * sec()) {
+    return 125;
+  }
+  if drift_ppb(21600 * sec() + 2160 * ms(), 21600 * sec()) != 100000 || !oscillator_assumption_holds(500000, 100000, sec(), 21600 * sec()) {
+    return 126;
+  }
+  // 負のずれ（壁時計が遅い）も同じ。分解能が 9 秒を超える入力は、確かめられないとして偽。
+  if drift_ppb(21600 * sec() - 21600 * ms(), 21600 * sec()) != 0 - 1000000 {
+    return 127;
+  }
+  if oscillator_assumption_holds(500000, 0, 10 * sec(), 21600 * sec()) {
+    return 128;
+  }
   return 0;
 }
 

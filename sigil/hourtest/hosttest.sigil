@@ -558,6 +558,25 @@ pub fn group5b() -> Int
   if do3.trusted || do3.log == "" || process_state(&d3, m0 + 5 * sec(), 0) != 1 {
     return 528;
   }
+  // 経過で誤差上限が 500 ms を超えた読み取りも、観測器を ERROR にする: 誤差上限 490 ms・発振器 500 ppm で同期し、30 秒後に読む（490 + 15 = 505 ms）。
+  let (e1, eo1) = on_measurement(&start(&boot_new()), 0, 490 * ms(), t0(), Some(500000), m0, &ts);
+  if !eo1.trusted {
+    return 529;
+  }
+  let (e2, es2, el2) = read(&e1, m0 + 30 * sec(), 0, &ts);
+  match es2 {
+    Supply.Available(iv) => {
+      return 530;
+    }
+    Supply.NotAvailable(u) => {}
+  }
+  if el2 == "" {
+    return 531;
+  }
+  let (e3, eo3) = on_measurement(&e2, 150 * ms(), 450 * ms(), utc_at(m0 + 31 * sec()), Some(100000), m0 + 31 * sec(), &ts);
+  if eo3.trusted || process_state(&e3, m0 + 31 * sec(), 0) != 1 {
+    return 532;
+  }
   // 状態を保存しない読み取りでは、後退を検出できない（これが read を使う理由）。
   match gated_supply(&b1, m0 + 5 * sec(), 0) {
     Supply.Available(iv) => {}

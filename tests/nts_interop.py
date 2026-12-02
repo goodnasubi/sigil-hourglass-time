@@ -22,7 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import SSL
 
 SIGIL = os.path.abspath(sys.argv[1])
@@ -70,7 +70,22 @@ def gen_pki():
         .serial_number(1001)
         .not_valid_before(now)
         .not_valid_after(end)
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
     srv_key = ec.generate_private_key(ec.SECP256R1())
@@ -84,6 +99,22 @@ def gen_pki():
         .not_valid_before(now)
         .not_valid_after(end)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
         .add_extension(x509.SubjectAlternativeName([x509.DNSName("ntske.test")]), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
@@ -286,6 +317,14 @@ def wait_tcp(port, timeout=10.0):
 def part_a(tmpdir, pki, ntsked_cmd, ntsd_cmd):
     ca_pem_path = os.path.join(tmpdir, "ca.pem")
     open(ca_pem_path, "wb").write(pki["ca_pem"])
+    cert_hex_path = os.path.join(tmpdir, "srv_cert.hex")
+    key_hex_path = os.path.join(tmpdir, "srv_key.hex")
+    ckey_path = os.path.join(tmpdir, "cookie.key")
+    open(cert_hex_path, "w").write(pki["srv_der"].hex() + "\n")
+    open(key_hex_path, "w").write(pki["srv_key_raw"].hex() + "\n")
+    os.chmod(key_hex_path, 0o600)
+    open(ckey_path, "w").write("1:" + COOKIE_KEY.hex() + "\n")
+    os.chmod(ckey_path, 0o600)
 
     ke_port = free_tcp_port()
     ntp_port = free_udp_port()
@@ -293,18 +332,16 @@ def part_a(tmpdir, pki, ntsked_cmd, ntsd_cmd):
     env_ke.update({
         "HOURGLASS_NTSKE_HOST": "127.0.0.1",
         "HOURGLASS_NTSKE_PORT": str(ke_port),
-        "HOURGLASS_NTS_CERT_HEX": pki["srv_der"].hex(),
-        "HOURGLASS_NTS_KEY_HEX": pki["srv_key_raw"].hex(),
-        "HOURGLASS_NTS_COOKIE_KEY_HEX": COOKIE_KEY.hex(),
-        "HOURGLASS_NTS_COOKIE_KEY_ID": "1",
+        "HOURGLASS_NTS_CERT_FILE": cert_hex_path,
+        "HOURGLASS_NTS_KEY_FILE": key_hex_path,
+        "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_path,
         "HOURGLASS_NTS_NTP_PORT": str(ntp_port),
     })
     env_ntp = dict(os.environ)
     env_ntp.update({
         "HOURGLASS_NTP_HOST": "127.0.0.1",
         "HOURGLASS_NTP_PORT": str(ntp_port),
-        "HOURGLASS_NTS_COOKIE_KEY_HEX": COOKIE_KEY.hex(),
-        "HOURGLASS_NTS_COOKIE_KEY_ID": "1",
+        "HOURGLASS_NTS_COOKIE_KEY_FILE": ckey_path,
     })
     p_ke = subprocess.Popen(ntsked_cmd, cwd=ROOT, env=env_ke, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     p_ntp = subprocess.Popen(ntsd_cmd, cwd=ROOT, env=env_ntp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

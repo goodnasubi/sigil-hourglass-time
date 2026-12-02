@@ -24,7 +24,10 @@ use hourglass.ntske.handle_ntske_request;
 use hourglass.ntske.ntske_error_code;
 use hourglass.ntske.parse_ntske_response;
 use hourglass.ntsserver.handle_nts_datagram;
+use hourglass.ratelimit.rate_allow;
+use hourglass.ratelimit.rate_new;
 use hourglass.sample.widen_bound;
+use hourglass.secretfile.reload_cookie_key_file;
 use hourglass.tls13.TlsClientDone;
 use hourglass.tls13.TlsError;
 use hourglass.tls13.TlsServerDone;
@@ -485,6 +488,56 @@ pub fn ntske_serve_loop(listener: &TcpListener, cert_chain_ders: &List<Bytes>, s
         fails = 0;
         handled = handled + 1;
         let unused = handle_one_ntske_conn(&stream, &cert_chain_ders, &server_ecdsa_priv, &ring, &ntp_host_opt, &ntp_port_opt);
+        match stream.shutdown() {
+          Ok(u) => {}
+          Err(e) => {}
+        }
+      }
+      Err(e) => {
+        fails = fails + 1;
+      }
+    }
+  }
+  return handled;
+}
+
+pub fn ntske_serve_loop_managed(listener: &TcpListener, cert_chain_ders: &List<Bytes>, server_ecdsa_priv: &Bytes, initial_ring: &CookieKeyRing, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>, cookie_key_file: &String, default_key_id: Int, reload_interval_s: Int, max_per_source_per_sec: Int, rate_table_cap: Int, budget: Int) -> Int
+  intent "接続元レート制限・cookie 鍵の定期再読み込み・遅い接続の切断付き NTS-KE サーバループ"
+  requires 1 <= max_per_source_per_sec && 1 <= rate_table_cap
+  ensures none
+  effects clock, fs.read, net.server, random, task.spawn, task.suspend
+{
+  let mut ring = initial_ring.clone();
+  let mut last_reload = clock.monotonic_nanos().unwrap_or(0);
+  let mut rate = rate_new(max_per_source_per_sec, 1000000000, rate_table_cap);
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match listener.accept() {
+      Ok(stream) => {
+        fails = 0;
+        handled = handled + 1;
+        let now = clock.monotonic_nanos().unwrap_or(0);
+        if reload_interval_s > 0 && cookie_key_file.byte_len() > 0 && now - last_reload >= reload_interval_s * 1000000000 {
+          match reload_cookie_key_file(&ring, &cookie_key_file, default_key_id) {
+            Some(next_ring) => {
+              ring = next_ring;
+            }
+            None => {}
+          }
+          last_reload = now;
+        }
+        let peer_host = match stream.peer_addr() {
+          Ok((h, pt)) => h,
+          Err(e) => "unknown",
+        };
+        if rate_allow(&mut rate, &peer_host, now) {
+          let unused = handle_one_ntske_conn(&stream, &cert_chain_ders, &server_ecdsa_priv, &ring, &ntp_host_opt, &ntp_port_opt);
+        }
+        match stream.shutdown() {
+          Ok(u) => {}
+          Err(e) => {}
+        }
       }
       Err(e) => {
         fails = fails + 1;
@@ -513,6 +566,70 @@ pub fn nts_serve_loop(sock: &mut UdpSocket, cfg: &ServerConfig, ring: &CookieKey
         fails = 0;
         handled = handled + 1;
         let now = clock.monotonic_nanos().unwrap_or(0);
+        let utc = clock.unix_seconds().unwrap_or(0) * 1000000000;
+        let rn = random.bytes(16).unwrap_or(Bytes.new());
+        let mut cnonces = List.new();
+        let mut ni = 0;
+        while ni < 8 {
+          cnonces.push(random.bytes(16).unwrap_or(Bytes.new()));
+          ni = ni + 1;
+        }
+        match handle_nts_datagram(&c, &ring, &mut rate, &mut inflight, &data, &host, now, utc, utc, &rn, &cnonces) {
+          Some(out) => {
+            match sock.send_to(&out, &host, port) {
+              Ok(u) => {}
+              Err(e) => {}
+            }
+          }
+          None => {}
+        }
+      }
+      Err(e) => {
+        match e {
+          UdpReceiveError.DatagramTooLarge => {
+            handled = handled + 1;
+          }
+          UdpReceiveError.Closed => {
+            fails = 1000;
+          }
+          _ => {
+            fails = fails + 1;
+          }
+        }
+      }
+    }
+  }
+  return handled;
+}
+
+pub fn nts_serve_loop_reloading(sock: &mut UdpSocket, cfg: &ServerConfig, initial_ring: &CookieKeyRing, cookie_key_file: &String, default_key_id: Int, reload_interval_s: Int, budget: Int) -> Int
+  intent "cookie 鍵の定期再読み込み付き NTS 認証済み NTPv4 サーバループ"
+  requires none
+  ensures none
+  effects clock, fs.read, net.server, random, task.suspend
+{
+  let c = honest_config(&cfg);
+  let mut ring = initial_ring.clone();
+  let mut last_reload = clock.monotonic_nanos().unwrap_or(0);
+  let mut rate = new_rate(&c);
+  let mut inflight = inflight_new(c.max_inflight);
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match sock.recv_from(c.udp_max) {
+      Ok((data, host, port)) => {
+        fails = 0;
+        handled = handled + 1;
+        let now = clock.monotonic_nanos().unwrap_or(0);
+        if reload_interval_s > 0 && cookie_key_file.byte_len() > 0 && now - last_reload >= reload_interval_s * 1000000000 {
+          match reload_cookie_key_file(&ring, &cookie_key_file, default_key_id) {
+            Some(next_ring) => {
+              ring = next_ring;
+            }
+            None => {}
+          }
+          last_reload = now;
+        }
         let utc = clock.unix_seconds().unwrap_or(0) * 1000000000;
         let rn = random.bytes(16).unwrap_or(Bytes.new());
         let mut cnonces = List.new();

@@ -1,5 +1,6 @@
-// hourglass-time の NTS 認証済み NTP サーバー CLI（ADR 0074 決定 2・3・6 の第 3 段）。
+// hourglass-time の NTS 認証済み NTP サーバー CLI（ADR 0074 決定 2・3・6、PR #6 P2-8）。
 // 非特権ポート（既定 5123）で待ち受け、起動側が UDP 123 へ転送する。平文要求は拒否する。
+// cookie マスター鍵は環境変数ではなくファイルまたは /dev/fd/N から読み込み、定期的に再読み込みする。
 
 module hourglass.ntsd
   targets server
@@ -8,50 +9,8 @@ module hourglass.ntsd
 use hourglass.ntpnet.bind;
 use hourglass.ntpserver.default_server_config;
 use hourglass.ntpserver.server_config_ok;
-use hourglass.ntske.new_cookie_key_ring;
-use hourglass.ntsnet.nts_serve_loop;
-
-fn hex_nibble(c: Int) -> Int
-  intent "16 進 ASCII 1 文字を 0..15 にする（不正は -1）"
-  requires none
-  ensures none
-  effects none
-{
-  if c >= 48 && c <= 57 {
-    return c - 48;
-  }
-  if c >= 65 && c <= 70 {
-    return c - 55;
-  }
-  if c >= 97 && c <= 102 {
-    return c - 87;
-  }
-  return 0 - 1;
-}
-
-fn decode_hex(s: &String) -> Option<Bytes>
-  intent "16 進文字列を Bytes へ変換する"
-  requires none
-  ensures none
-  effects none
-{
-  let b = s.as_bytes();
-  if b.byte_len() % 2 != 0 {
-    return None;
-  }
-  let mut out = Bytes.with_capacity(b.byte_len() / 2);
-  let mut i = 0;
-  while i < b.byte_len() {
-    let hi = hex_nibble(b.get(i).unwrap_or(0));
-    let lo = hex_nibble(b.get(i + 1).unwrap_or(0));
-    if hi < 0 || lo < 0 {
-      return None;
-    }
-    out.push(hi * 16 + lo);
-    i = i + 2;
-  }
-  return Some(out);
-}
+use hourglass.ntsnet.nts_serve_loop_reloading;
+use hourglass.secretfile.read_cookie_key_file;
 
 fn env_int(name: String, default: Int) -> Int
   intent "環境変数を整数として読む"
@@ -63,10 +22,10 @@ fn env_int(name: String, default: Int) -> Int
 }
 
 pub fn main(args: List<String>) -> Int
-  intent "NTS 認証済み NTP サーバーを起動する"
+  intent "NTS 認証済み NTP サーバーを起動する（cookie 鍵はファイル・FD から読み込み定期再読み込みする）"
   requires none
   ensures none
-  effects clock, env, net.server, random, task.suspend
+  effects clock, env, fs.read, net.server, random, task.suspend
 {
   let mut c = default_server_config(0);
   let host = env.get(&"HOURGLASS_NTP_HOST").unwrap_or("");
@@ -78,22 +37,19 @@ pub fn main(args: List<String>) -> Int
   if !server_config_ok(&c) {
     return 0 - 1;
   }
-  let ckey_hex = env.get(&"HOURGLASS_NTS_COOKIE_KEY_HEX").unwrap_or("");
+  let ckey_file = env.get(&"HOURGLASS_NTS_COOKIE_KEY_FILE").unwrap_or("");
   let ckey_id = env_int("HOURGLASS_NTS_COOKIE_KEY_ID", 1);
-  let ckey_opt = decode_hex(&ckey_hex);
-  if ckey_opt.is_none() {
-    return 0 - 2;
-  }
-  let ring_opt = new_cookie_key_ring(ckey_id, ckey_opt.unwrap_or(Bytes.new()));
+  let reload_s = env_int("HOURGLASS_NTS_COOKIE_KEY_RELOAD_S", 300);
+  let ring_opt = read_cookie_key_file(&ckey_file, ckey_id);
   match ring_opt {
     None => {
-      return 0 - 3;
+      return 0 - 2;
     }
     Some(ring) => {
       match bind(&c) {
         Ok(s) => {
           let mut sock = s;
-          return nts_serve_loop(&mut sock, &c, &ring, env_int("HOURGLASS_NTP_BUDGET", 0 - 1));
+          return nts_serve_loop_reloading(&mut sock, &c, &ring, &ckey_file, ckey_id, reload_s, env_int("HOURGLASS_NTP_BUDGET", 0 - 1));
         }
         Err(e) => {
           return 0 - 4;

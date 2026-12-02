@@ -1,54 +1,15 @@
-// hourglass-time の NTS-KE サーバー CLI（ADR 0074 決定 2・3・6 の第 3 段）。
+// hourglass-time の NTS-KE サーバー CLI（ADR 0074 決定 2・3・6、PR #6 P2-3・P2-8）。
 // 非特権ポート（既定 5123）で待ち受け、起動側が TCP 4460 へ転送する。
+// 秘密（ECDSA 秘密鍵・cookie マスター鍵）は環境変数ではなくファイルまたは /dev/fd/N から読み込む。
 
 module hourglass.ntsked
   targets server
   trust none
 
-use hourglass.ntske.new_cookie_key_ring;
-use hourglass.ntsnet.ntske_serve_loop;
-
-fn hex_nibble(c: Int) -> Int
-  intent "16 進 ASCII 1 文字を 0..15 にする（不正は -1）"
-  requires none
-  ensures none
-  effects none
-{
-  if c >= 48 && c <= 57 {
-    return c - 48;
-  }
-  if c >= 65 && c <= 70 {
-    return c - 55;
-  }
-  if c >= 97 && c <= 102 {
-    return c - 87;
-  }
-  return 0 - 1;
-}
-
-fn decode_hex(s: &String) -> Option<Bytes>
-  intent "16 進文字列を Bytes へ変換する"
-  requires none
-  ensures none
-  effects none
-{
-  let b = s.as_bytes();
-  if b.byte_len() % 2 != 0 {
-    return None;
-  }
-  let mut out = Bytes.with_capacity(b.byte_len() / 2);
-  let mut i = 0;
-  while i < b.byte_len() {
-    let hi = hex_nibble(b.get(i).unwrap_or(0));
-    let lo = hex_nibble(b.get(i + 1).unwrap_or(0));
-    if hi < 0 || lo < 0 {
-      return None;
-    }
-    out.push(hi * 16 + lo);
-    i = i + 2;
-  }
-  return Some(out);
-}
+use hourglass.ntsnet.ntske_serve_loop_managed;
+use hourglass.secretfile.decode_hex_trimmed;
+use hourglass.secretfile.read_cookie_key_file;
+use hourglass.secretfile.read_hex_file;
 
 fn env_int(name: String, default: Int) -> Int
   intent "環境変数を整数として読む"
@@ -60,10 +21,10 @@ fn env_int(name: String, default: Int) -> Int
 }
 
 pub fn main(args: List<String>) -> Int
-  intent "NTS-KE サーバーを起動する"
+  intent "NTS-KE サーバーを起動する（秘密はファイル・FD から読み込み、cookie 鍵を定期再読み込みする）"
   requires none
   ensures none
-  effects clock, env, net.server, random, task.spawn, task.suspend
+  effects clock, env, fs.read, net.server, random, task.spawn, task.suspend
 {
   let mut host = env.get(&"HOURGLASS_NTSKE_HOST").unwrap_or("");
   if host == "" {
@@ -71,24 +32,37 @@ pub fn main(args: List<String>) -> Int
   }
   let port = env_int("HOURGLASS_NTSKE_PORT", 5123);
   let budget = env_int("HOURGLASS_NTSKE_BUDGET", 0 - 1);
+  let cert_file = env.get(&"HOURGLASS_NTS_CERT_FILE").unwrap_or("");
   let cert_hex = env.get(&"HOURGLASS_NTS_CERT_HEX").unwrap_or("");
-  let key_hex = env.get(&"HOURGLASS_NTS_KEY_HEX").unwrap_or("");
-  let ckey_hex = env.get(&"HOURGLASS_NTS_COOKIE_KEY_HEX").unwrap_or("");
+  let key_file = env.get(&"HOURGLASS_NTS_KEY_FILE").unwrap_or("");
+  let ckey_file = env.get(&"HOURGLASS_NTS_COOKIE_KEY_FILE").unwrap_or("");
   let ckey_id = env_int("HOURGLASS_NTS_COOKIE_KEY_ID", 1);
+  let reload_s = env_int("HOURGLASS_NTS_COOKIE_KEY_RELOAD_S", 300);
+  let mut rate_per_sec = env_int("HOURGLASS_NTSKE_RATE_PER_SEC", 20);
+  if rate_per_sec < 1 {
+    rate_per_sec = 1;
+  }
+  let mut rate_cap = env_int("HOURGLASS_NTSKE_RATE_CAP", 10000);
+  if rate_cap < 1 {
+    rate_cap = 1;
+  }
 
-  let cert_opt = decode_hex(&cert_hex);
-  let key_opt = decode_hex(&key_hex);
-  let ckey_opt = decode_hex(&ckey_hex);
-  if cert_opt.is_none() || key_opt.is_none() || ckey_opt.is_none() {
+  let mut cert_opt = None;
+  if cert_file != "" {
+    cert_opt = read_hex_file(&cert_file);
+  } else if cert_hex != "" {
+    cert_opt = decode_hex_trimmed(&cert_hex);
+  }
+  let key_opt = read_hex_file(&key_file);
+  let ring_opt = read_cookie_key_file(&ckey_file, ckey_id);
+  if cert_opt.is_none() || key_opt.is_none() || ring_opt.is_none() {
     return 0 - 1;
   }
   let cert_der = cert_opt.unwrap_or(Bytes.new());
   let key_bytes = key_opt.unwrap_or(Bytes.new());
-  let ckey_bytes = ckey_opt.unwrap_or(Bytes.new());
-  if key_bytes.byte_len() != 32 || ckey_bytes.byte_len() != 32 {
+  if key_bytes.byte_len() != 32 {
     return 0 - 2;
   }
-  let ring_opt = new_cookie_key_ring(ckey_id, ckey_bytes);
   match ring_opt {
     None => {
       return 0 - 3;
@@ -107,7 +81,7 @@ pub fn main(args: List<String>) -> Int
         ntp_port_opt = Some(ntp_port_val);
       }
       return match net.listen(&host, port, 64) {
-        Ok(listener) => ntske_serve_loop(&listener, &chain, &key_bytes, &ring, &ntp_host_opt, &ntp_port_opt, budget),
+        Ok(listener) => ntske_serve_loop_managed(&listener, &chain, &key_bytes, &ring, &ntp_host_opt, &ntp_port_opt, &ckey_file, ckey_id, reload_s, rate_per_sec, rate_cap, budget),
         Err(e) => 0 - 4,
       };
     }

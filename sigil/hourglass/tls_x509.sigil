@@ -1292,13 +1292,15 @@ pub fn verify_cert_chain_with_policy(chain_ders: &List<Bytes>, trust_anchor_ders
   }
 
   // チェーンを順に検証し、信頼アンカーへ接続する
+  // RFC 5280 §4.2.1.9 に従い、pathLenConstraint の中間 CA 数には自己発行証明書（subject == issuer）を含めない。
   let mut cur_idx = 0;
+  let mut non_self_issued_cas = 0;
   let mut trusted = false;
   while cur_idx < chain.len() && !trusted {
     let cert = chain.get(cur_idx).map(|x| x.clone()).unwrap_or(leaf.clone());
     check_validity_coarse(&cert, &clk)?;
     // まず信頼アンカーに発行者がいるか確認（AKI/SKI 照合 + 署名検証まで通る候補を選ぶ）
-    let matched_anchor = try_verify_against_anchors(&cert, &anchors, &crls, &clk, cur_idx, require_crl)?;
+    let matched_anchor = try_verify_against_anchors(&cert, &anchors, &crls, &clk, non_self_issued_cas, require_crl)?;
     if matched_anchor {
       trusted = true;
     } else {
@@ -1306,12 +1308,15 @@ pub fn verify_cert_chain_with_policy(chain_ders: &List<Bytes>, trust_anchor_ders
         return Err(X509Error.UntrustedIssuer);
       }
       let issuer = chain.get(cur_idx + 1).map(|x| x.clone()).unwrap_or(leaf.clone());
-      check_ca_constraints(&issuer, cur_idx)?;
+      check_ca_constraints(&issuer, non_self_issued_cas)?;
       if !bytes_eq(&cert.issuer_der, &issuer.subject_der) || !aki_matches_ski(&cert, &issuer) {
         return Err(X509Error.UntrustedIssuer);
       }
       verify_sig_p256(&issuer.public_key, &cert.tbs_raw, &cert.sig_der)?;
       check_not_revoked(&cert, &issuer, &crls, &clk, require_crl)?;
+      if !bytes_eq(&issuer.subject_der, &issuer.issuer_der) {
+        non_self_issued_cas = non_self_issued_cas + 1;
+      }
     }
     cur_idx = cur_idx + 1;
   }

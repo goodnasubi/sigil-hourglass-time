@@ -1,0 +1,348 @@
+// 第 5 段（公開前の検証: ADR 0074 決定 6、Issue #9）の長時間ファジングおよび P2-9 性能実測ハーネス。
+// ネイティブ出力で実行し、各パーサが大量の異常・境界入力でクラッシュ・パニックしないことと、
+// 定数時間 AEAD_AES_SIV_CMAC_256 の処理性能を実測する。
+
+module hourtest.stage5fuzz
+  targets server
+  trust none
+
+use hourglass.aessiv.aes_siv_cmac_256_open;
+use hourglass.aessiv.aes_siv_cmac_256_seal;
+use hourglass.nts.parse_nts_request;
+use hourglass.nts.peek_nts_response;
+use hourglass.ntske.handle_ntske_request;
+use hourglass.ntske.new_cookie_key_ring;
+use hourglass.ntske.parse_ntske_response;
+use hourglass.packet.decode_packet;
+use hourglass.tls13.parse_server_hello;
+use hourglass.tls13.read_one_record;
+use hourglass.tls_x509.parse_cert;
+use hourglass.tls_x509.parse_crl;
+
+fn env_int(name: String, default: Int) -> Int
+  intent "環境変数を整数として読む"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+fn lcg_next(st: Int) -> Int
+  intent "桁あふれしない 31 ビット線形合同法で次の乱数状態を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let base = st & 2147483647;
+  return base * 1103515245 + 12345 & 2147483647;
+}
+
+fn gen_bytes(seed: Int, len: Int, mode: Int) -> (Int, Bytes)
+  intent "境界・異常・ランダムのバイト列を生成する"
+  requires 0 <= len && len <= 2048
+  ensures none
+  effects none
+{
+  let mut st = seed;
+  let mut out = Bytes.with_capacity(len);
+  let mut i = 0;
+  while i < len {
+    st = lcg_next(st);
+    let mut b = st >> 16 & 255;
+    if mode == 0 && i == 0 {
+      // ASN.1 SEQUENCE (0x30) / TLS record (0x16/0x17) / NTP v4 (0x23/0x24) 等の先頭誘導
+      let pick = st >> 24 & 3;
+      if pick == 0 {
+        b = 48;
+      } else if pick == 1 {
+        b = 35;
+      } else if pick == 2 {
+        b = 36;
+      } else {
+        b = 22;
+      }
+    } else if mode == 1 {
+      // 0x00 / 0xFF 偏重の境界入力
+      if (st & 1) == 0 {
+        b = 0;
+      } else {
+        b = 255;
+      }
+    }
+    out.push(b);
+    i = i + 1;
+  }
+  return (st, out);
+}
+
+fn next_len(st: Int, max_len: Int) -> (Int, Int)
+  intent "境界長とランダム長を混ぜて次の入力長を選ぶ"
+  requires 1 <= max_len && max_len <= 2048
+  ensures none
+  effects none
+{
+  let s1 = lcg_next(st);
+  let kind = s1 >> 16 & 7;
+  let mut n = 0;
+  if kind == 0 {
+    n = 0;
+  } else if kind == 1 {
+    n = 47;
+  } else if kind == 2 {
+    n = 48;
+  } else if kind == 3 {
+    n = 52;
+  } else if kind == 4 {
+    n = 1232;
+  } else if kind == 5 {
+    n = 1233;
+  } else {
+    n = (s1 >> 20) % (max_len + 1);
+  }
+  if n > max_len {
+    n = max_len;
+  }
+  return (s1, n);
+}
+
+pub fn fuzz_packet() -> Int
+  intent "NTPv4 パケットパーサ（decode_packet）を FUZZ_SECS 秒間ファジングし反復数を返す"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let secs = env_int("FUZZ_SECS", 1);
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let limit_ns = secs * 1000000000;
+  let mut st = 1010101;
+  let mut iters = 0;
+  let mut done = false;
+  while !done {
+    let (s1, n) = next_len(st, 1300);
+    let (s2, buf) = gen_bytes(s1, n, iters % 3);
+    st = s2;
+    let unused = decode_packet(&buf);
+    iters = iters + 1;
+    if iters % 1024 == 0 {
+      let now = clock.monotonic_nanos().unwrap_or(0);
+      if now - start >= limit_ns {
+        done = true;
+      }
+    }
+  }
+  return iters;
+}
+
+pub fn fuzz_ntske() -> Int
+  intent "NTS-KE レコードパーサ（parse_ntske_response / handle_ntske_request）を FUZZ_SECS 秒間ファジングする"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let secs = env_int("FUZZ_SECS", 1);
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let limit_ns = secs * 1000000000;
+  let mut k32 = Bytes.with_capacity(32);
+  let mut ki = 0;
+  while ki < 32 {
+    k32.push(ki + 1);
+    ki = ki + 1;
+  }
+  match new_cookie_key_ring(1, k32.clone()) {
+    None => {
+      return 0;
+    }
+    Some(ring) => {
+      let mut allowed = List.new();
+      allowed.push("ntske.test");
+      let mut cnonces = List.new();
+      let mut n16 = Bytes.with_capacity(16);
+      let mut ni = 0;
+      while ni < 16 {
+        n16.push(ni);
+        ni = ni + 1;
+      }
+      let mut ci = 0;
+      while ci < 8 {
+        cnonces.push(n16.clone());
+        ci = ci + 1;
+      }
+      let sk32 = Secret.from_bytes(k32.clone());
+      let mut st = 2020202;
+      let mut iters = 0;
+      let mut done = false;
+      while !done {
+        let (s1, n) = next_len(st, 512);
+        let (s2, buf) = gen_bytes(s1, n, iters % 3);
+        st = s2;
+        let u1 = parse_ntske_response(&buf, &"ntske.test", 123, &allowed);
+        let u2 = handle_ntske_request(&buf, &ring, &sk32, &sk32, &cnonces, &None, &None);
+        iters = iters + 1;
+        if iters % 256 == 0 {
+          let now = clock.monotonic_nanos().unwrap_or(0);
+          if now - start >= limit_ns {
+            done = true;
+          }
+        }
+      }
+      return iters;
+    }
+  }
+}
+
+pub fn fuzz_nts() -> Int
+  intent "NTS 拡張パーサ（scan_nts_packet / peek_nts_response）を FUZZ_SECS 秒間ファジングする"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let secs = env_int("FUZZ_SECS", 1);
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let limit_ns = secs * 1000000000;
+  let mut st = 3030303;
+  let mut iters = 0;
+  let mut done = false;
+  while !done {
+    let (s1, n) = next_len(st, 1300);
+    let (s2, buf) = gen_bytes(s1, n, iters % 3);
+    st = s2;
+    let u1 = parse_nts_request(&buf);
+    let u2 = peek_nts_response(&buf);
+    iters = iters + 1;
+    if iters % 1024 == 0 {
+      let now = clock.monotonic_nanos().unwrap_or(0);
+      if now - start >= limit_ns {
+        done = true;
+      }
+    }
+  }
+  return iters;
+}
+
+pub fn fuzz_x509() -> Int
+  intent "X.509 証明書・CRL パーサ（parse_cert / parse_crl）を FUZZ_SECS 秒間ファジングする"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let secs = env_int("FUZZ_SECS", 1);
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let limit_ns = secs * 1000000000;
+  let mut st = 4040404;
+  let mut iters = 0;
+  let mut done = false;
+  while !done {
+    let (s1, n) = next_len(st, 1024);
+    let (s2, buf) = gen_bytes(s1, n, iters % 3);
+    st = s2;
+    let u1 = parse_cert(&buf);
+    let u2 = parse_crl(&buf);
+    iters = iters + 1;
+    if iters % 512 == 0 {
+      let now = clock.monotonic_nanos().unwrap_or(0);
+      if now - start >= limit_ns {
+        done = true;
+      }
+    }
+  }
+  return iters;
+}
+
+pub fn fuzz_tls13() -> Int
+  intent "TLS 1.3 メッセージパーサ（read_one_record / parse_server_hello）を FUZZ_SECS 秒間ファジングする"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let secs = env_int("FUZZ_SECS", 1);
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let limit_ns = secs * 1000000000;
+  let mut sid = Bytes.with_capacity(32);
+  let mut si = 0;
+  while si < 32 {
+    sid.push(si);
+    si = si + 1;
+  }
+  let mut st = 5050505;
+  let mut iters = 0;
+  let mut done = false;
+  while !done {
+    let (s1, n) = next_len(st, 512);
+    let (s2, buf) = gen_bytes(s1, n, iters % 3);
+    st = s2;
+    let u1 = read_one_record(&buf, 0);
+    let u2 = parse_server_hello(&buf, &sid);
+    iters = iters + 1;
+    if iters % 1024 == 0 {
+      let now = clock.monotonic_nanos().unwrap_or(0);
+      if now - start >= limit_ns {
+        done = true;
+      }
+    }
+  }
+  return iters;
+}
+
+pub fn bench_aessiv() -> Int
+  intent "P2-9: 定数時間 AEAD_AES_SIV_CMAC_256（seal+open）の BENCH_ITERS 回実行時間（ms）を返す"
+  requires none
+  ensures none
+  effects clock, env
+{
+  let iters = env_int("BENCH_ITERS", 1000);
+  let mut k = Bytes.with_capacity(32);
+  let mut i = 0;
+  while i < 32 {
+    k.push(i * 7 + 3 & 255);
+    i = i + 1;
+  }
+  let sk = Secret.from_bytes(k);
+  // NTS 応答相当: AD1 = NTP(48) + UniqueID(36) = 84 バイト、AD2 = nonce(16 バイト)、平文 = cookie(104 バイト)
+  let mut ad1 = Bytes.with_capacity(84);
+  i = 0;
+  while i < 84 {
+    ad1.push(i & 255);
+    i = i + 1;
+  }
+  let mut nonce = Bytes.with_capacity(16);
+  i = 0;
+  while i < 16 {
+    nonce.push(i + 100 & 255);
+    i = i + 1;
+  }
+  let mut pt = Bytes.with_capacity(104);
+  i = 0;
+  while i < 104 {
+    pt.push(i * 3 + 1 & 255);
+    i = i + 1;
+  }
+  let mut ads = List.new();
+  ads.push(ad1);
+  ads.push(nonce);
+
+  let t0 = clock.monotonic_nanos().unwrap_or(0);
+  let mut n = 0;
+  while n < iters {
+    match aes_siv_cmac_256_seal(&sk, &ads, &pt) {
+      Ok(ct) => {
+        match aes_siv_cmac_256_open(&sk, &ads, &ct) {
+          Ok(dec) => {
+            if dec.byte_len() != pt.byte_len() {
+              return 0 - 2;
+            }
+          }
+          Err(e) => {
+            return 0 - 3;
+          }
+        }
+      }
+      Err(e) => {
+        return 0 - 1;
+      }
+    }
+    n = n + 1;
+  }
+  let t1 = clock.monotonic_nanos().unwrap_or(0);
+  return (t1 - t0) / 1000000;
+}

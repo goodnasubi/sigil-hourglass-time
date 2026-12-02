@@ -72,6 +72,7 @@ expect_eq "第 2 段の試験（評価器）" "$(run_eval hourtest/nettest.sigil
 expect_eq "第 3 段の試験（評価器）" "$(run_eval hourtest/ntstest.sigil run)" 0
 expect_eq "第 4 段の試験（評価器）" "$(run_eval hourtest/hosttest.sigil run)" 0
 expect_eq "第 4 段の P2 修正の試験（評価器）" "$(run_eval hourtest/ntsfixtest.sigil run)" 0
+expect_eq "第 5 段の試験（評価器）" "$(run_eval hourtest/stage5test.sigil run)" 0
 
 NATIVE=${CHECK_NATIVE:-auto}
 if [[ "$NATIVE" == "auto" ]]; then
@@ -96,6 +97,9 @@ if [[ "$NATIVE" == "1" ]]; then
   EXE6="$TMP/native_ntsfixtest"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/ntsfixtest.sigil run -o "$EXE6" > "$TMP/build6.log" 2>&1) || { cat "$TMP/build6.log" >&2; fail "ネイティブ出力のビルド（P2 修正）"; }
   expect_eq "第 4 段の P2 修正の試験（ネイティブ）" "$(timeout 600 "$EXE6" 2>&1)" 0
+  EXE7="$TMP/native_stage5test"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/stage5test.sigil run -o "$EXE7" > "$TMP/build7.log" 2>&1) || { cat "$TMP/build7.log" >&2; fail "ネイティブ出力のビルド（第 5 段）"; }
+  expect_eq "第 5 段の試験（ネイティブ）" "$(timeout 600 "$EXE7" 2>&1)" 0
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
@@ -112,6 +116,13 @@ if [[ "${CHECK_NTS_INTEROP:-1}" == "1" ]]; then
   python3 -c "import cryptography, OpenSSL" 2> /dev/null || fail "cryptography / pyOpenSSL がない（pip install cryptography pyOpenSSL。省くなら CHECK_NTS_INTEROP=0）"
   python3 tests/nts_interop.py "$SIGIL" > "$TMP/nts_interop.log" 2>&1 || { cat "$TMP/nts_interop.log" >&2; fail "第 3 段相互運用試験（tests/nts_interop.py）"; }
   tail -n 1 "$TMP/nts_interop.log" | sed 's/^/ok: /'
+fi
+
+# 5e. 第 5 段の結合・負荷・鍵更新試験（P2-3 残り・P2-8）
+if [[ "${CHECK_STAGE5_VERIFY:-1}" == "1" ]]; then
+  python3 -c "import cryptography, OpenSSL" 2> /dev/null || fail "cryptography / pyOpenSSL がない（省くなら CHECK_STAGE5_VERIFY=0）"
+  python3 tests/stage5_verify.py "$SIGIL" > "$TMP/stage5_verify.log" 2>&1 || { cat "$TMP/stage5_verify.log" >&2; fail "第 5 段結合・負荷・鍵更新試験（tests/stage5_verify.py）"; }
+  tail -n 1 "$TMP/stage5_verify.log" | sed 's/^/ok: /'
 fi
 
 # 5d. ホスト時計の確認（第 4 段）: サブ秒の壁時計・単調時計が取れ、壁時計と単調時計の速さの差が 500 ppm 以内であること

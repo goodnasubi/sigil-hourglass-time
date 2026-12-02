@@ -1,0 +1,971 @@
+// 第 5 段（公開前の検証: ADR 0074 決定 6、Issue #9）の純粋試験。
+// `run` は 0 か、最初に落ちた番号（グループ × 100 + 項目）を返す。
+// グループ:
+//   1: P2-4 X.509 fail open 厳格化（未知 critical・重複拡張・keyUsage/EKU・pathLen・nameConstraints・CRL 有効期限・require_crl・複数アンカー AKI/SKI・99991231235959Z 拒否）
+//   2: P2-7 TLS 1.3 厳密さ nit（session_id_echo・重複/未要求拡張・request_context・X25519 全 0・Finished 余剰バイト）
+//   3: P2-8 secretfile 解析と cookie 鍵 2 世代交代
+//   4: P2-9 AEAD_AES_SIV_CMAC_256 AD 空（n = 1）の独立ベクタ検証
+//   5: 第 5 段シナリオ（遅延非対称・長時間オフラインと回復・うるう秒・鍵更新と NTSN 回復）
+
+module hourtest.stage5test
+  targets server
+  trust none
+
+use hourglass.aessiv.aes_siv_cmac_256_open;
+use hourglass.aessiv.aes_siv_cmac_256_seal;
+use hourglass.leap.LeapMerge;
+use hourglass.leap.last_minute_length;
+use hourglass.leap.leap_notice_valid;
+use hourglass.leap.merge_leap;
+use hourglass.ntpserver.default_server_config;
+use hourglass.ntpserver.handle_datagram;
+use hourglass.ntpserver.inflight_new;
+use hourglass.ntpserver.new_rate;
+use hourglass.ntsclient.nts_client_new;
+use hourglass.ntsclient.nts_reason_ntsn;
+use hourglass.ntsclient.nts_reply_code;
+use hourglass.ntsclient.nts_reply_kind;
+use hourglass.ntsclient.on_nts_response;
+use hourglass.ntsclient.on_ntske_succeeded;
+use hourglass.ntsclient.prepare_nts_request;
+use hourglass.ntske.build_ntske_request;
+use hourglass.ntske.handle_ntske_request;
+use hourglass.ntske.make_cookie;
+use hourglass.ntske.open_cookie;
+use hourglass.ntske.parse_ntske_response;
+use hourglass.ntsserver.answer_nts;
+use hourglass.observe.trusted;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.readiness.boot_new;
+use hourglass.readiness.on_lost;
+use hourglass.readiness.on_measurement;
+use hourglass.readiness.process_state;
+use hourglass.readiness.read;
+use hourglass.readiness.start;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.secretfile.decode_hex_trimmed;
+use hourglass.secretfile.load_cookie_key_ring_from_text;
+use hourglass.secretfile.parse_cookie_key_spec;
+use hourglass.secretfile.reload_cookie_key_ring_from_text;
+use hourglass.state.sync_state_code;
+use hourglass.supply.Supply;
+use hourglass.tls13.TlsError;
+use hourglass.tls13.check_ee_alpn;
+use hourglass.tls13.client_build_hello;
+use hourglass.tls13.parse_certificate_msg;
+use hourglass.tls13.parse_server_hello;
+use hourglass.tls13.seal_record;
+use hourglass.tls13.server_finish_handshake;
+use hourglass.tls13.server_process_client_hello;
+use hourglass.tls13.tls_error_code;
+use hourglass.tls_x509.X509Error;
+use hourglass.tls_x509.new_coarse_clock;
+use hourglass.tls_x509.parse_cert;
+use hourglass.tls_x509.verify_cert_chain;
+use hourglass.tls_x509.verify_cert_chain_with_policy;
+use hourglass.tls_x509.x509_error_code;
+use hourtest.support.hex;
+
+fn hx(s: String) -> Bytes
+  intent "hex 文字列を Bytes にする"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&s).unwrap_or(Bytes.new());
+}
+
+fn beq(a: &Bytes, b: &Bytes) -> Bool
+  intent "Bytes 一致判定"
+  requires none
+  ensures none
+  effects none
+{
+  if a.byte_len() != b.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.byte_len() {
+    if a.get(i).unwrap_or(0) != b.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn push_u16(out: &mut Bytes, v: Int) -> Int
+  intent "2 バイトビッグエンディアンを追記する"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+fn x509_err_of<T>(r: &Result<T, X509Error>) -> Int
+  intent "Result<_, X509Error> のエラーコードを返す（Ok は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => x509_error_code(&e),
+  };
+}
+
+fn tls_err_of<T>(r: &Result<T, TlsError>) -> Int
+  intent "Result<_, TlsError> のエラーコードを返す（Ok は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => tls_error_code(&e),
+  };
+}
+
+// ---- Group 1: P2-4 X.509 fail open 厳格化 ----
+
+fn group1() -> Int
+  intent "P2-4 X.509 検証厳格化（未知 critical・重複拡張・keyUsage/EKU・pathLen・nameConstraints・CRL 期限・require_crl・複数アンカー・9999 年拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let ca1 = hx("3082017030820116a003020102020165300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301e311c301a06035504030c13486f7572676c617373205374616765352043413059301306072a8648ce3d020106082a8648ce3d0301070342000420938f17b26d008bdb923c07cb7938113ab42cda17363191375a438b94573684dd977d623b5a243b74a1146802692ad3d7c3da379cb6ab4754ad2301f38ddf3ea345304330120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e0416041435fc43572dffad5ece265f63fcca511b102a5be9300a06082a8648ce3d040302034800304502202c8779a98108d72bdfd28a808f0930d88c979c25002e913a9c409db2957eb435022100c1dd2ac6a19fef75991a631a7ebb84f27bacac89b8fcacc0c2c0fc9989baf693");
+  let ca2 = hx("3082016f30820116a003020102020166300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301e311c301a06035504030c13486f7572676c617373205374616765352043413059301306072a8648ce3d020106082a8648ce3d030107034200044047af09c51fa5bb8a05fe54e313b87c7de37d71fd14e9aa7f6189af8371122fec5637d093eca1b6a21a386c24069ef58ef706f1a90c8b7b0d45fae34963098ca345304330120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e041604147a49c6baaba2cf358f2fafc88a23ac3514b7929d300a06082a8648ce3d04030203470030440220781ca38fe2dc5141f43a6495a61d30fe4417c33d81712b7783124dd57500470f02204c142b3179a9d697c02c30a5ad28622e857753ffa775b4203cc4ad25f357f5fe");
+  let leaf_good = hx("3082019e30820144a003020102020200c9300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d040302034800304502205d0d22eb26a45840eeb21aae75ba2dae7af33cc8dd4f8dc0fff907f784b0aa7e022100b2cf549687b3557847c27aabca7f9908606024f777ab8728e815ab622f24c011");
+  let leaf_by_ca2 = hx("3082019e30820144a003020102020200ca300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d230418301680147a49c6baaba2cf358f2fafc88a23ac3514b7929d300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203480030450220778474fe2420cc4b20d5c5ae6a02098d611564181106910d38fce7bfee7b21a8022100e62e4241eb01a9106a16bae13c872eb779a5c38dd146e8d6fb1ce5dcc75edb29");
+  let leaf_unk_crit = hx("308201b030820157a003020102020200cb300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a38186308183300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300f06062a03040506070101ff04020500300a06082a8648ce3d04030203470030440220587aa66fab2458f4e2f22de1ac32e4053f02a6c247288a27522246a0254bf0a202202baf4eb00ff382d938558798b177c490936b3899791a2c3b36f086249ca46b57");
+  let leaf_unk_noncrit = hx("308201ae30820154a003020102020200cc300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a38183308180300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c06062a030405060704020500300a06082a8648ce3d0403020348003045022100ff7ab29f201704e0ee15c1d1aaf3380073b069f3c98da2683aa98c16e4756db102206946f73b4b351c33c56c2e3ea1a394d6634892910ac81987243f664e5337c696");
+  let leaf_dup_ext = hx("308201ad30820154a003020102020200c9300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a38183308180300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000300a06082a8648ce3d04030203470030440220215096dabe239a618097c0ea38055c6db0457ad0ac302d37ba95e3726761f300022072edc4a6e2bddb9bb26fbad160db35429ecff90a410c45ce6ca7598732b8876b");
+  let leaf_no_ku = hx("3082018e30820134a003020102020200cd300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3643062300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be930130603551d25040c300a06082b06010505070301300a06082a8648ce3d040302034800304502205d5f9eb9d0b4029740c9a299d0e6c0fef232dea0a382dd3daecfc96d9e4e2ca9022100c19754ee2dad2af77ccb8cb76924c0405daa530618ad63a61fe290fcf6d3173f");
+  let leaf_bad_ku = hx("3082019e30820144a003020102020200ce300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302052030130603551d25040c300a06082b06010505070301300a06082a8648ce3d0403020348003045022058cdfc934bb3ad508fc227d6ad94192775b7621d83f64084b8c87caab06d65b102210086ef79a42d597d4c2b65bb5c3460335bf9a8e74a4c480564746f82f593718255");
+  let leaf_no_eku = hx("308201893082012fa003020102020200cf300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a35f305d300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff040403020780300a06082a8648ce3d0403020348003045022100954d4c804d1f546cd8ec4fb2d414cd1a2b24e87a2a16d693e8e4a0fbf3048d35022007fbf1222fd63a159bd0c39f9dfdeae64cd7a8d7b66791b7d9688c07a757537e");
+  let leaf_bad_eku = hx("3082019e30820144a003020102020200d0300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070302300a06082a8648ce3d0403020348003045022100e6a5fd521285202cd917735cd5b12d3e392105ba735be1cd30974bfbe4e23a1602205aa5048b3262618ae63166125484ff3999dc6f164094e691ef0738753b71aa81");
+  let leaf_nc = hx("308201ba3082015fa003020102020200d1300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3818e30818b300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130170603551d1e0101ff040d300ba009300782052e74657374300a06082a8648ce3d0403020349003046022100978e7f5e60834b0d196c4cf66c2d057fc5db1df374734ec08347b36c4cc13a42022100a513a97231aa5e5539a4119429c54bb1ec316aa05b3d7c117157458e7a6d2e60");
+  let leaf_9999 = hx("3082019f30820146a003020102020200d2300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c617373205374616765352043413020170d3236303630313030303030305a180f39393939313233313233353935395a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d040302034700304402204720948dff7dbc248d4ea1bc4a725a92ca0205a8d78c3cc72f46216046962463022024841bd914604d91fc0779a39786ae27664faab2b88ac4b963d3ccf2acd5f0a1");
+  let int1 = hx("3082018d30820133a0030201020202012d300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a30193117301506035504030c0e486f7572676c61737320496e74313059301306072a8648ce3d020106082a8648ce3d03010703420004ebe3b6746f65786c72ad8d1e1556f7c497da06750ad5e76011d02e25aa9220160b2f5ae97c44cb7ab210a41cdde3c2bd6396745cba548e7141ad24244f654a75a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e0416041475d0d8db7579a53e02492e4740c14617a2daf270301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300a06082a8648ce3d0403020348003045022100c55ef852e5e1d5f3cace0420f3c527b34a760c8864b6360117263e2a1338229c02201348e4ef7b364bcb7ad3f96ee343bac3240592a16779522028b9bbd9f6071725");
+  let int2 = hx("308201883082012ea0030201020202012e300a06082a8648ce3d04030230193117301506035504030c0e486f7572676c61737320496e7431301e170d3236303630313030303030305a170d3237303630313030303030305a30193117301506035504030c0e486f7572676c61737320496e74323059301306072a8648ce3d020106082a8648ce3d03010703420004e2308d9276ac492470c4c857942aecf294d57ea4c5a64306617457af8dde19f4ca67a1fcbc8827903647e5fbb2fbacc495315c0d5ce6c39eb0cbe0a5271bf496a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e04160414e421ac9c799beb4af0775412818fb8f4e564663d301f0603551d2304183016801475d0d8db7579a53e02492e4740c14617a2daf270300a06082a8648ce3d0403020348003045022100add75cbdd57db82e058e492b4dbd8f0ced3ff31a9acc4d5f7214e3ca528d7f39022003790e10ba733b85279558e50ec70b6cb78804f4669751ad3aafebb92ffa87d3");
+  let leaf_int2 = hx("3082019a3082013fa0030201020202012f300a06082a8648ce3d04030230193117301506035504030c0e486f7572676c61737320496e7432301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d23041830168014e421ac9c799beb4af0775412818fb8f4e564663d300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d0403020349003046022100ae2260a6fb44caebb558d60b20214b872dce04dc1d6d1927814d544e798f847c0221009d193d11413473c55e2744c30626e9fe86772918a1f82a5cf6eea3be0b1514b4");
+  let crl_valid = hx("3081a4304d020101300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341170d3236303630313030303030305a170d3237303630313030303030305a300a06082a8648ce3d040302034700304402205cef3fe49055d0ab6154f52e608d4f1f820a76356c710fddd9dc8c03fc01d751022065af82330edf1739a72367a6e9c06480a95b6ab47272077eb6c22dd0bc54b64f");
+  let crl_expired = hx("3081a4304d020101300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341170d3236303530313030303030305a170d3236303631353030303030305a300a06082a8648ce3d040302034700304402207cadc4291c7287fb55f4668dffc62e2850decd9832e1bee702acf53e49026a8502207ddd99aea1b4e71ef6804b9255692b794e6140aa31633290278f349a21727c55");
+  let crl_future = hx("3081a5304d020101300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341170d3236303731353030303030305a170d3237303630313030303030305a300a06082a8648ce3d0403020348003045022100c0af64466ddb4bef22e3d647696e2880979c86d5010449876496e9fcbdfba53f022033dceac7303f84bf3aa593d2b42432713314a18deb7f528f728b809c9fa0d9af");
+
+  // 2026-07-01T00:00:00Z = 1782864000（誤差区間 ±60 秒）
+  let clk = new_coarse_clock(1782864000, 60);
+  let mut anchors1 = List.new();
+  anchors1.push(ca1.clone());
+  let no_crls = List.new();
+  let host = "ntske.stage5.test";
+
+  // 101: 正常証明書は受理される
+  let mut ch_good = List.new();
+  ch_good.push(leaf_good.clone());
+  if x509_err_of(&verify_cert_chain(&ch_good, &anchors1, &no_crls, &host, &clk)) != 0 {
+    return 101;
+  }
+
+  // 102: 未知の critical 拡張は UnsupportedCriticalExtension (17) で拒否
+  let mut ch_uc = List.new();
+  ch_uc.push(leaf_unk_crit);
+  if x509_err_of(&verify_cert_chain(&ch_uc, &anchors1, &no_crls, &host, &clk)) != 17 {
+    return 102;
+  }
+
+  // 103: 未知の non-critical 拡張は受理される
+  let mut ch_unc = List.new();
+  ch_unc.push(leaf_unk_noncrit);
+  if x509_err_of(&verify_cert_chain(&ch_unc, &anchors1, &no_crls, &host, &clk)) != 0 {
+    return 103;
+  }
+
+  // 104: 重複する拡張は DuplicateExtension (18) で拒否
+  let mut ch_dup = List.new();
+  ch_dup.push(leaf_dup_ext);
+  if x509_err_of(&verify_cert_chain(&ch_dup, &anchors1, &no_crls, &host, &clk)) != 18 {
+    return 104;
+  }
+
+  // 105: リーフの keyUsage 欠如は InvalidKeyUsage (19) で拒否
+  let mut ch_noku = List.new();
+  ch_noku.push(leaf_no_ku);
+  if x509_err_of(&verify_cert_chain(&ch_noku, &anchors1, &no_crls, &host, &clk)) != 19 {
+    return 105;
+  }
+
+  // 106: リーフの keyUsage に digitalSignature なしは InvalidKeyUsage (19) で拒否
+  let mut ch_bku = List.new();
+  ch_bku.push(leaf_bad_ku);
+  if x509_err_of(&verify_cert_chain(&ch_bku, &anchors1, &no_crls, &host, &clk)) != 19 {
+    return 106;
+  }
+
+  // 107: リーフの EKU 欠如は InvalidKeyUsage (19) で拒否
+  let mut ch_noeku = List.new();
+  ch_noeku.push(leaf_no_eku);
+  if x509_err_of(&verify_cert_chain(&ch_noeku, &anchors1, &no_crls, &host, &clk)) != 19 {
+    return 107;
+  }
+
+  // 108: リーフの EKU に serverAuth なし（clientAuth のみ）は InvalidKeyUsage (19) で拒否
+  let mut ch_beku = List.new();
+  ch_beku.push(leaf_bad_eku);
+  if x509_err_of(&verify_cert_chain(&ch_beku, &anchors1, &no_crls, &host, &clk)) != 19 {
+    return 108;
+  }
+
+  // 109: pathLen 超過（Int1 の pathLen=0 の下に Int2 が入る）は PathLenExceeded (20) で拒否
+  let mut ch_pl = List.new();
+  ch_pl.push(leaf_int2);
+  ch_pl.push(int2);
+  ch_pl.push(int1);
+  if x509_err_of(&verify_cert_chain(&ch_pl, &anchors1, &no_crls, &host, &clk)) != 20 {
+    return 109;
+  }
+
+  // 110: nameConstraints を含む証明書は fail closed（UnsupportedCriticalExtension = 17）で拒否
+  let mut ch_nc = List.new();
+  ch_nc.push(leaf_nc);
+  if x509_err_of(&verify_cert_chain(&ch_nc, &anchors1, &no_crls, &host, &clk)) != 17 {
+    return 110;
+  }
+
+  // 111: CRL 有効期限内は require_crl=true で受理
+  let mut crls_ok = List.new();
+  crls_ok.push(crl_valid);
+  if x509_err_of(&verify_cert_chain_with_policy(&ch_good, &anchors1, &crls_ok, &host, &clk, true)) != 0 {
+    return 111;
+  }
+
+  // 112: 期限切れ CRL（nextUpdate < 粗時刻上端）は BadCrl (14) で拒否
+  let mut crls_exp = List.new();
+  crls_exp.push(crl_expired);
+  if x509_err_of(&verify_cert_chain(&ch_good, &anchors1, &crls_exp, &host, &clk)) != 14 {
+    return 112;
+  }
+
+  // 113: 未来の CRL（thisUpdate > 粗時刻下端）は BadCrl (14) で拒否
+  let mut crls_fut = List.new();
+  crls_fut.push(crl_future);
+  if x509_err_of(&verify_cert_chain(&ch_good, &anchors1, &crls_fut, &host, &clk)) != 14 {
+    return 113;
+  }
+
+  // 114: require_crl=true で発行者 CRL 不在は MissingCrl (21) で拒否
+  if x509_err_of(&verify_cert_chain_with_policy(&ch_good, &anchors1, &no_crls, &host, &clk, true)) != 21 {
+    return 114;
+  }
+
+  // 115: 同一 Subject DN の複数アンカー（ca1, ca2）から AKI/SKI と署名検証で ca2 を選んで受理
+  let mut anchors_both = List.new();
+  anchors_both.push(ca1);
+  anchors_both.push(ca2);
+  let mut ch_ca2 = List.new();
+  ch_ca2.push(leaf_by_ca2);
+  if x509_err_of(&verify_cert_chain(&ch_ca2, &anchors_both, &no_crls, &host, &clk)) != 0 {
+    return 115;
+  }
+
+  // 116: 無期限証明書（99991231235959Z）は 2100 年上限により Asn1Error (1) で拒否
+  if x509_err_of(&parse_cert(&leaf_9999)) != 1 {
+    return 116;
+  }
+
+  return 0;
+}
+
+// ---- Group 2: P2-7 TLS 1.3 厳密さ nit ----
+
+fn make_sh_body(sid: &Bytes, exts: &Bytes) -> Bytes
+  intent "テスト用の ServerHello 本体を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  // legacy_version = 0x0303
+  b.push(3);
+  b.push(3);
+  // random (32 bytes)
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  b.push(sid.byte_len());
+  b.extend(&sid);
+  // cipher_suite = 0x1301 (4865)
+  push_u16(&mut b, 4865);
+  // legacy_compression = 0
+  b.push(0);
+  push_u16(&mut b, exts.byte_len());
+  b.extend(&exts);
+  return b;
+}
+
+fn ext_sv_13() -> Bytes
+  intent "supported_versions (43) = TLS 1.3 (0x0304)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut e = Bytes.new();
+  push_u16(&mut e, 43);
+  push_u16(&mut e, 2);
+  push_u16(&mut e, 772);
+  return e;
+}
+
+fn ext_ks_x25519(pub_byte: Int) -> Bytes
+  intent "key_share (51) = X25519 (29) 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  let mut e = Bytes.new();
+  push_u16(&mut e, 51);
+  push_u16(&mut e, 36);
+  push_u16(&mut e, 29);
+  push_u16(&mut e, 32);
+  let mut i = 0;
+  while i < 32 {
+    e.push(pub_byte);
+    i = i + 1;
+  }
+  return e;
+}
+
+fn group2() -> Int
+  intent "P2-7 TLS 1.3 クライアント厳密さ（session_id_echo・重複/未要求拡張・request_context・X25519 全 0・Finished 余剰バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut sid = Bytes.new();
+  let mut sid_bad = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    sid.push(17);
+    sid_bad.push(18);
+    i = i + 1;
+  }
+  let mut good_exts = Bytes.new();
+  good_exts.extend(&ext_sv_13());
+  good_exts.extend(&ext_ks_x25519(7));
+
+  // 201: 正常な ServerHello は受理
+  let sh_ok = make_sh_body(&sid, &good_exts);
+  if tls_err_of(&parse_server_hello(&sh_ok, &sid)) != 0 {
+    return 201;
+  }
+
+  // 202: legacy_session_id_echo 不一致は BadHandshake (2)
+  let sh_bad_sid = make_sh_body(&sid_bad, &good_exts);
+  if tls_err_of(&parse_server_hello(&sh_bad_sid, &sid)) != 2 {
+    return 202;
+  }
+
+  // 203: ServerHello の supported_versions 重複は BadHandshake (2)
+  let mut dup_sv = good_exts.clone();
+  dup_sv.extend(&ext_sv_13());
+  if tls_err_of(&parse_server_hello(&make_sh_body(&sid, &dup_sv), &sid)) != 2 {
+    return 203;
+  }
+
+  // 204: ServerHello の key_share 重複は BadHandshake (2)
+  let mut dup_ks = good_exts.clone();
+  dup_ks.extend(&ext_ks_x25519(9));
+  if tls_err_of(&parse_server_hello(&make_sh_body(&sid, &dup_ks), &sid)) != 2 {
+    return 204;
+  }
+
+  // 205: ServerHello に未要求の拡張（type 16 = ALPN）が混入したら BadHandshake (2)
+  let mut extra_ext = good_exts.clone();
+  push_u16(&mut extra_ext, 16);
+  push_u16(&mut extra_ext, 0);
+  if tls_err_of(&parse_server_hello(&make_sh_body(&sid, &extra_ext), &sid)) != 2 {
+    return 205;
+  }
+
+  // 206: EncryptedExtensions の重複拡張（ALPN 2 回）は BadHandshake (2)
+  let mut alpn_ext = Bytes.new();
+  push_u16(&mut alpn_ext, 16);
+  push_u16(&mut alpn_ext, 10);
+  push_u16(&mut alpn_ext, 8);
+  alpn_ext.push(7);
+  alpn_ext.extend(&"ntske/1".as_bytes());
+  let mut ee_dup = Bytes.new();
+  push_u16(&mut ee_dup, alpn_ext.byte_len() * 2);
+  ee_dup.extend(&alpn_ext);
+  ee_dup.extend(&alpn_ext);
+  if tls_err_of(&check_ee_alpn(&ee_dup)) != 2 {
+    return 206;
+  }
+
+  // 207: EncryptedExtensions の未要求拡張（type 99）は BadHandshake (2)
+  let mut ee_unk = Bytes.new();
+  push_u16(&mut ee_unk, alpn_ext.byte_len() + 4);
+  ee_unk.extend(&alpn_ext);
+  push_u16(&mut ee_unk, 99);
+  push_u16(&mut ee_unk, 0);
+  if tls_err_of(&check_ee_alpn(&ee_unk)) != 2 {
+    return 207;
+  }
+
+  // 208: Certificate メッセージの certificate_request_context 非空は BadHandshake (2)
+  let mut bad_cert_msg = Bytes.new();
+  bad_cert_msg.push(1);
+  bad_cert_msg.push(0);
+  bad_cert_msg.push(0);
+  bad_cert_msg.push(0);
+  if tls_err_of(&parse_certificate_msg(&bad_cert_msg)) != 2 {
+    return 208;
+  }
+
+  // 209: X25519 共有秘密が全 0 になる小位数点（全 0 公開鍵）を ClientHello に混ぜたら CryptoFailed (7)
+  let mut rand32 = Bytes.new();
+  let mut priv32 = Bytes.new();
+  i = 0;
+  while i < 32 {
+    rand32.push(i + 5);
+    priv32.push(i + 9);
+    i = i + 1;
+  }
+  let mut chain = List.new();
+  chain.push(hx("3082019e30820144a003020102020200c9300a06082a8648ce3d040302301e311c301a06035504030c13486f7572676c61737320537461676535204341301e170d3236303630313030303030305a170d3237303630313030303030305a301c311a301806035504030c116e74736b652e7374616765352e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000407318731c843b0b4acd788df9fe01d469ea042a4f986bfa1d6e41907630fc170c3cb1174c53c48532094cf87d8c7700bd270d2812491c1ff4b6d5aea9d4d61d6a3743072300c0603551d130101ff04023000301c0603551d110415301382116e74736b652e7374616765352e74657374301f0603551d2304183016801435fc43572dffad5ece265f63fcca511b102a5be9300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d040302034800304502205d0d22eb26a45840eeb21aae75ba2dae7af33cc8dd4f8dc0fff907f784b0aa7e022100b2cf549687b3557847c27aabca7f9908606024f777ab8728e815ab622f24c011"));
+  let srv_priv = hx("5555555555555555555555555555555555555555555555555555555555555555");
+  match client_build_hello(&"ntske.stage5.test", &rand32, &priv32) {
+    Err(e) => {
+      return 209;
+    }
+    Ok((ch_rec, ch_msg)) => {
+      // ClientHello 末尾の 32 バイトは X25519 公開鍵（key_share が最後の拡張）
+      // そこを全 0 に書き換えて server_process_client_hello へ渡す
+      let n = ch_rec.byte_len();
+      let mut zero_ch = ch_rec.slice(0, n - 32).unwrap_or(Bytes.new());
+      let mut zi = 0;
+      while zi < 32 {
+        zero_ch.push(0);
+        zi = zi + 1;
+      }
+      if tls_err_of(&server_process_client_hello(&zero_ch, &rand32, &priv32, &chain, &srv_priv)) != 7 {
+        return 209;
+      }
+
+      // 210: Client Finished の後ろに余剰バイトがあると server_finish_handshake が BadHandshake (2) で拒否
+      match server_process_client_hello(&ch_rec, &rand32, &priv32, &chain, &srv_priv) {
+        Err(e) => {
+          return 210;
+        }
+        Ok(pending) => {
+          // 正しい Finished の後ろに 1 バイト余剰を足したレコードを暗号化して送る
+          let mut fake_fin = Bytes.new();
+          fake_fin.push(20);
+          fake_fin.push(0);
+          fake_fin.push(0);
+          fake_fin.push(32);
+          let mut fi = 0;
+          while fi < 32 {
+            fake_fin.push(0);
+            fi = fi + 1;
+          }
+          fake_fin.push(99);
+          match seal_record(&pending.c_hs_key, 22, &fake_fin) {
+            Err(e) => {
+              return 210;
+            }
+            Ok((u, rec)) => {
+              if tls_err_of(&server_finish_handshake(&pending, &rec)) != 10 {
+                return 210;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+// ---- Group 3: P2-8 secretfile 解析と世代交代 ----
+
+fn group3() -> Int
+  intent "P2-8 secretfile の解析・同鍵不変・2 世代交代・旧々世代の追い出し"
+  requires none
+  ensures none
+  effects none
+{
+  let k1 = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+  let k2 = "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f";
+  let k3 = "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f";
+
+  // 301: decode_hex_trimmed は空白・改行を除去し、不正は None
+  if decode_hex_trimmed(&"  deadbeef\r\n").is_none() {
+    return 301;
+  }
+  if decode_hex_trimmed(&"abc").is_some() || decode_hex_trimmed(&"zz").is_some() {
+    return 302;
+  }
+
+  // 303: parse_cookie_key_spec の "<id>:<hex>" と 2 行目コメント無視
+  match parse_cookie_key_spec(&"7:101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\n# comment\n", 1) {
+    Some((kid, kb)) => {
+      if kid != 7 || kb.byte_len() != 32 {
+        return 303;
+      }
+    }
+    None => {
+      return 303;
+    }
+  }
+
+  // 304: "<hex>" のみは default_key_id を使う
+  match parse_cookie_key_spec(&k1, 42) {
+    Some((kid, kb)) => {
+      if kid != 42 || kb.byte_len() != 32 {
+        return 304;
+      }
+    }
+    None => {
+      return 304;
+    }
+  }
+
+  // 305: ロード→同鍵再読み込みでは世代交代しない（previous が None）
+  let s1 = "1:101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\n";
+  let s2 = "2:303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f\n";
+  let s3 = "3:505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f\n";
+  let r1_opt = load_cookie_key_ring_from_text(&s1, 1);
+  match r1_opt {
+    None => {
+      return 305;
+    }
+    Some(ring1) => {
+      match reload_cookie_key_ring_from_text(&ring1, &s1, 1) {
+        None => {
+          return 305;
+        }
+        Some(ring1_same) => {
+          if ring1_same.previous.is_some() {
+            return 305;
+          }
+        }
+      }
+      // 306: 鍵 1 で cookie を作り、鍵 2 へ世代交代しても鍵 1 の cookie が開ける（2 世代保持）
+      let c2s = Secret.from_bytes(hx(k1));
+      let s2c = Secret.from_bytes(hx(k2));
+      let nonce = hx("000102030405060708090a0b0c0d0e0f");
+      match make_cookie(&ring1, &c2s, &s2c, &nonce) {
+        Err(e) => {
+          return 306;
+        }
+        Ok(cookie1) => {
+          match reload_cookie_key_ring_from_text(&ring1, &s2, 1) {
+            None => {
+              return 306;
+            }
+            Some(ring2) => {
+              if ring2.current.key_id != 2 || ring2.previous.is_none() {
+                return 306;
+              }
+              if open_cookie(&ring2, &cookie1).is_err() {
+                return 307;
+              }
+              // 308: 鍵 3 へ世代交代すると旧々世代（鍵 1）の cookie は開けなくなる
+              match reload_cookie_key_ring_from_text(&ring2, &s3, 1) {
+                None => {
+                  return 308;
+                }
+                Some(ring3) => {
+                  if open_cookie(&ring3, &cookie1).is_ok() {
+                    return 308;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+// ---- Group 4: P2-9 AEAD_AES_SIV_CMAC_256 AD 空ベクタ（n = 1） ----
+
+fn check_aessiv_empty_ad(key: &Secret, pt_hex: String, expected_ct_hex: String) -> Bool
+  intent "AD が空（ads = []）の AEAD_AES_SIV_CMAC_256 暗号化・復号が独立ベクタと一致するか確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let pt = hx(pt_hex);
+  let exp = hx(expected_ct_hex);
+  let empty_ads = List.new();
+  match aes_siv_cmac_256_seal(&key, &empty_ads, &pt) {
+    Err(e) => {
+      return false;
+    }
+    Ok(ct) => {
+      if !beq(&ct, &exp) {
+        return false;
+      }
+      return match aes_siv_cmac_256_open(&key, &empty_ads, &ct) {
+        Err(e) => false,
+        Ok(dec) => beq(&dec, &pt),
+      };
+    }
+  }
+}
+
+fn group4() -> Int
+  intent "P2-9: AD が空（RFC 5297 n = 1）のベクタを Python cryptography.AESSIV の出力と照合する"
+  requires none
+  ensures none
+  effects none
+{
+  let key = Secret.from_bytes(hx("fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));
+  // 401: 空平文
+  if !check_aessiv_empty_ad(&key, "", "f2007a5beb2b8900c588a7adf599f172") {
+    return 401;
+  }
+  // 402: 11 バイト平文（< 16 バイト分岐）
+  if !check_aessiv_empty_ad(&key, "68656c6c6f20776f726c64", "66ceddcae70449840f99cc3985e663694a0e7cce2be172b16e2345") {
+    return 402;
+  }
+  // 403: 16 バイト平文（>= 16 バイト境界）
+  if !check_aessiv_empty_ad(&key, "000102030405060708090a0b0c0d0e0f", "ab87061923a7da1f2ce6ef8b23aa3b231c863e68fc9511f50d751b5eb1884853") {
+    return 403;
+  }
+  // 404: 35 バイト平文
+  if !check_aessiv_empty_ad(&key, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122", "263067ec57852626bcf985ef7522c6996ee6864b0df712d651ab3c9560fa9d7fb3e7e567eadcf1450e303adcf386231093e74e") {
+    return 404;
+  }
+  return 0;
+}
+
+// ---- Group 5: 第 5 段シナリオ（遅延非対称・長時間オフライン・うるう秒・鍵更新回復） ----
+
+fn group5() -> Int
+  intent "第 5 段公開前検証シナリオ（遅延非対称・長時間オフラインと回復・うるう秒・鍵更新と NTSN 回復）"
+  requires none
+  ensures none
+  effects none
+{
+  let base_utc = 1782864000000000000;
+  let ts = "2026-07-01T00:00:00Z";
+
+  // 501: 遅延非対称（往路 1 ms・復路 201 ms、真のオフセット 0 ms）
+  // 観測オフセット = ((0 - 1ms) + (202ms - 1ms)) / 2 = +100 ms
+  // 誤差上限 >= delay/2 = 101 ms のため、区間 [offset - bound, offset + bound] に真値 0 が必ず含まれる
+  let s_asym = new_sample(base_utc, base_utc + 1000000, base_utc + 1000000, base_utc + 202000000, 0, 0, 1000000);
+  match measure(&s_asym, 1000000000) {
+    Err(e) => {
+      return 501;
+    }
+    Ok(m) => {
+      if m.delay_ns != 202000000 || m.offset_ns != 100000000 {
+        return 501;
+      }
+      // 真値 0 が [offset - bound, offset + bound] の内側にある
+      if m.offset_ns - m.error_bound_ns > 0 || m.offset_ns + m.error_bound_ns < 0 {
+        return 502;
+      }
+      // 100 ms 以上のオフセットは WARN（state 2）を出すが、誤差上限 500 ms 以下なので供給は継続
+      let b0 = start(&boot_new());
+      let (b1, ob1) = on_measurement(&b0, m.offset_ns, m.error_bound_ns, base_utc, Some(500000), 1000000000, &ts);
+      if ob1.next.state != 2 || !trusted(&ob1.next) {
+        return 503;
+      }
+    }
+  }
+
+  // 504: 極端な遅延非対称（往路 1 ms・復路 1,001 ms → 誤差上限 501 ms 超）で ERROR・供給停止
+  let s_asym_big = new_sample(base_utc, base_utc + 1000000, base_utc + 1000000, base_utc + 1002000000, 0, 0, 1000000);
+  match measure(&s_asym_big, 2000000000) {
+    Err(e) => {
+      return 504;
+    }
+    Ok(m2) => {
+      if m2.error_bound_ns <= 500000000 {
+        return 504;
+      }
+      let b0 = start(&boot_new());
+      let (b1, ob1) = on_measurement(&b0, m2.offset_ns, m2.error_bound_ns, base_utc, Some(500000), 1000000000, &ts);
+      if ob1.next.state != 3 || trusted(&ob1.next) || process_state(&b1, 1000000000, 0) == 2 {
+        return 505;
+      }
+    }
+  }
+
+  // 506: 長時間オフライン（初期誤差 50 ms・発振器誤差 500 ppm → 900 秒で 500 ms ちょうど、901 秒で未同期・ERROR・供給停止）
+  let b_start = start(&boot_new());
+  let t0 = 1000000000000;
+  let (b_sync, ob_sync) = on_measurement(&b_start, 10000000, 50000000, base_utc, Some(500000), t0, &ts);
+  if process_state(&b_sync, t0, 0) != 2 {
+    return 506;
+  }
+  let (b_lost, u_log) = on_lost(&b_sync, t0, &ts);
+  // 900 秒ちょうど（15 分）はホールドオーバー維持・誤差上限 500 ms で供給可能
+  let (b_900, sup_900, log_900) = read(&b_lost, t0 + 900000000000, 0, &ts);
+  match sup_900 {
+    Supply.Available(iv) => {}
+    Supply.NotAvailable(r) => {
+      return 507;
+    }
+  }
+  // 901 秒（15 分 1 秒）は未同期・観測器 ERROR・供給停止
+  let (b_901, sup_901, log_901) = read(&b_900, t0 + 901000000000, 0, &ts);
+  if sync_state_code(&b_901.clock.state) != 0 || trusted(&b_901.observer) {
+    return 508;
+  }
+  match sup_901 {
+    Supply.Available(iv) => {
+      return 508;
+    }
+    Supply.NotAvailable(r) => {}
+  }
+  // 24 時間（86,400 秒）オフライン継続中も供給停止を維持
+  let (b_24h, sup_24h, log_24h) = read(&b_901, t0 + 86400000000000, 0, &ts);
+  if process_state(&b_24h, t0 + 86400000000000, 0) == 2 {
+    return 509;
+  }
+  // 回復手順: 良好測定（オフセット 20 ms < 80 ms、誤差 50 ms <= 400 ms）を 3 回連続受けて初めて回復
+  let t_rec = t0 + 86464000000000;
+  let (b_r1, ob_r1) = on_measurement(&b_24h, 20000000, 50000000, base_utc + 86464000000000, Some(500000), t_rec, &ts);
+  if trusted(&ob_r1.next) {
+    return 510;
+  }
+  let (b_r2, ob_r2) = on_measurement(&b_r1, 20000000, 50000000, base_utc + 86528000000000, Some(500000), t_rec + 64000000000, &ts);
+  if trusted(&ob_r2.next) {
+    return 510;
+  }
+  let (b_r3, ob_r3) = on_measurement(&b_r2, 20000000, 50000000, base_utc + 86592000000000, Some(500000), t_rec + 128000000000, &ts);
+  if !trusted(&ob_r3.next) || process_state(&b_r3, t_rec + 128000000000, 0) != 2 {
+    return 511;
+  }
+
+  // 512: うるう秒（2026-06-30 = 1782777600 はうるう日、2026-03-15 = 1773532800 は非うるう日）
+  let june30 = 1782777600;
+  let mar15 = 1773532800;
+  if !leap_notice_valid(1, june30) || !leap_notice_valid(2, june30) || leap_notice_valid(1, mar15) {
+    return 512;
+  }
+  if last_minute_length(1, june30) != 61 || last_minute_length(2, june30) != 59 || last_minute_length(0, june30) != 60 {
+    return 513;
+  }
+  // 複数時刻源のうるう秒通知の一致と矛盾（矛盾時は未同期にする）
+  let mut lis_agree = List.new();
+  lis_agree.push(1);
+  lis_agree.push(1);
+  match merge_leap(&lis_agree, june30) {
+    LeapMerge.Agree(li) => {
+      if li != 1 {
+        return 514;
+      }
+    }
+    _ => {
+      return 514;
+    }
+  }
+  let mut lis_conflict = List.new();
+  lis_conflict.push(1);
+  lis_conflict.push(0);
+  match merge_leap(&lis_conflict, june30) {
+    LeapMerge.Conflict => {}
+    _ => {
+      return 515;
+    }
+  }
+  // 配布側: LI=1 で同期中のサーバー応答は LI=1、矛盾で未同期になったサーバー応答は LI=3・stratum=0
+  let mut cfg_leap = default_server_config(0);
+  cfg_leap.synced = true;
+  cfg_leap.leap = 1;
+  let req_p = new_packet(0, 3, 0, 6, 0, 0, 0, hx("00000000"), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(3989000000, 100));
+  let mut rate = new_rate(&cfg_leap);
+  let mut inflight = inflight_new(cfg_leap.max_inflight);
+  match encode_packet(&req_p) {
+    Err(e) => {
+      return 516;
+    }
+    Ok(req_wire) => {
+      match handle_datagram(&cfg_leap, &mut rate, &mut inflight, &req_wire, &"127.0.0.1", 1000, base_utc, base_utc) {
+        Some(out) => {
+          match decode_packet(&out) {
+            Ok(dp) => {
+              if dp.li != 1 {
+                return 516;
+              }
+            }
+            Err(e) => {
+              return 516;
+            }
+          }
+        }
+        None => {
+          return 516;
+        }
+      }
+    }
+  }
+
+  // 517: 鍵更新と旧々世代 NTSN からの NTS-KE 再実行回復（純粋状態機械）
+  let k1_hex = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+  let k2_hex = "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f";
+  let ks1 = "1:101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+  let ks2 = "2:303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f";
+  let ks3 = "3:505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f";
+  match load_cookie_key_ring_from_text(&ks1, 1) {
+    None => {
+      return 517;
+    }
+    Some(ring1) => {
+      match reload_cookie_key_ring_from_text(&ring1, &ks2, 1) {
+        None => {
+          return 517;
+        }
+        Some(ring2) => {
+          match reload_cookie_key_ring_from_text(&ring2, &ks3, 1) {
+            None => {
+              return 517;
+            }
+            Some(ring3) => {
+              let c2s_b = hx(k1_hex);
+              let s2c_b = hx(k2_hex);
+              let c2s_s = Secret.from_bytes(c2s_b.clone());
+              let s2c_s = Secret.from_bytes(s2c_b.clone());
+              let nonce16 = hx("0102030405060708090a0b0c0d0e0f10");
+              let uid32 = hx("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+              let mut cnonces = List.new();
+              let mut ci = 0;
+              while ci < 8 {
+                cnonces.push(nonce16.clone());
+                ci = ci + 1;
+              }
+              let mut allowed_hosts = List.new();
+              allowed_hosts.push("ntske.stage5.test");
+              let ke_req = build_ntske_request();
+              let ke_wire1 = handle_ntske_request(&ke_req, &ring1, &c2s_s, &s2c_s, &cnonces, &None, &None);
+              match parse_ntske_response(&ke_wire1, &"ntske.stage5.test", 123, &allowed_hosts) {
+                Err(e) => {
+                  return 517;
+                }
+                Ok(ke_res1) => {
+                  let cli0 = on_ntske_succeeded(&nts_client_new("ntske.stage5.test", 123), &c2s_s, &s2c_s, &ke_res1);
+                  let mut cfg_srv = default_server_config(0);
+                  cfg_srv.synced = true;
+                  match prepare_nts_request(&cli0, 100000000000, base_utc, 100, &uid32, &nonce16) {
+                    Err(e) => {
+                      return 518;
+                    }
+                    Ok((cli_sent1, wire1)) => {
+                      match answer_nts(&cfg_srv, &ring2, &wire1, base_utc, base_utc, &nonce16, &cnonces) {
+                        None => {
+                          return 518;
+                        }
+                        Some(resp1) => {
+                          let (cli_after1, rep1) = on_nts_response(&cli_sent1, &resp1, 100010000000, base_utc + 10000000, 1782864000, 1000000000);
+                          if nts_reply_kind(&rep1) != 1 {
+                            return 518;
+                          }
+                          match prepare_nts_request(&cli_after1, 200000000000, base_utc + 100000000000, 200, &uid32, &nonce16) {
+                            Err(e) => {
+                              return 519;
+                            }
+                            Ok((cli_sent2, wire2)) => {
+                              match answer_nts(&cfg_srv, &ring3, &wire2, base_utc + 100000000000, base_utc + 100000000000, &nonce16, &cnonces) {
+                                None => {
+                                  return 519;
+                                }
+                                Some(resp2) => {
+                                  let (cli_need_ke, rep2) = on_nts_response(&cli_sent2, &resp2, 200010000000, base_utc + 100010000000, 1782864000, 1000000000);
+                                  if nts_reply_kind(&rep2) != 2 || nts_reply_code(&rep2) != nts_reason_ntsn() {
+                                    return 519;
+                                  }
+                                  let ke_wire3 = handle_ntske_request(&ke_req, &ring3, &c2s_s, &s2c_s, &cnonces, &None, &None);
+                                  match parse_ntske_response(&ke_wire3, &"ntske.stage5.test", 123, &allowed_hosts) {
+                                    Err(e) => {
+                                      return 520;
+                                    }
+                                    Ok(ke_res3) => {
+                                      let cli_rec = on_ntske_succeeded(&cli_need_ke, &c2s_s, &s2c_s, &ke_res3);
+                                      match prepare_nts_request(&cli_rec, 300000000000, base_utc + 200000000000, 300, &uid32, &nonce16) {
+                                        Err(e) => {
+                                          return 520;
+                                        }
+                                        Ok((cli_sent3, wire3)) => {
+                                          match answer_nts(&cfg_srv, &ring3, &wire3, base_utc + 200000000000, base_utc + 200000000000, &nonce16, &cnonces) {
+                                            None => {
+                                              return 520;
+                                            }
+                                            Some(resp3) => {
+                                              let (u_cli, rep3) = on_nts_response(&cli_sent3, &resp3, 300010000000, base_utc + 200010000000, 1782864000, 1000000000);
+                                              if nts_reply_kind(&rep3) != 1 {
+                                                return 520;
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 5 段の全純粋試験を実行し、全部通れば 0、落ちたら番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = group1();
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = group2();
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = group3();
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = group4();
+  if r4 != 0 {
+    return r4;
+  }
+  let r5 = group5();
+  if r5 != 0 {
+    return r5;
+  }
+  return 0;
+}

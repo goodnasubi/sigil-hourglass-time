@@ -5,10 +5,12 @@
 ## ドキュメント
 
 - [概念と設計方針](docs/concept.md)
+- [第 4 段 P2 整理](docs/stage4-p2-triage.md)
+- [第 5 段 公開前の検証と証拠](docs/stage5-verification.md)
 
 ## 状態
 
-[ADR 0074](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0074-hourglass-time.md) の決定 6 の段 1「純粋な核」、段 2「閉域での相互運用」、段 3「認証済みの取得と配布（NTS / NTS-KE）」を実装した。段 1 は副作用を持たない算術と状態、段 2 は UDP の mode 3/4 の送受信とポーリング・KoD・時刻源の集約、段 3 は前提の TLS 1.3 クライアント/サーバー・X.509 検証・TLS Exporter・`AEAD_AES_SIV_CMAC_256` と、NTS-KE・NTS 認証済み NTPv4・cookie 管理とバックオフを載せた。段 4「ホスト時計と観測」で、ホスト時計の補正の方針と権限の分離、Argus 形式の観測、起動と時刻準備完了の分離、期限両端の試験を足し、PR #6 のレビューの P2 10 件を整理した（[docs/stage4-p2-triage.md](docs/stage4-p2-triage.md)）。長時間ファジングと外部公開（段 5）は含まない。
+[ADR 0074](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0074-hourglass-time.md) の決定 6 の段 1「純粋な核」、段 2「閉域での相互運用」、段 3「認証済みの取得と配布（NTS / NTS-KE）」、段 4「ホスト時計と観測」、段 5「公開前の検証」を実装・検証した。段 5 では PR #6 申し送り P2（P2-3 残り・P2-4・P2-7・P2-8・P2-9）を対応し、最大負荷・遅延非対称・長時間オフライン・うるう秒・鍵更新回復・60 秒ネイティブファジングの証拠を [docs/stage5-verification.md](docs/stage5-verification.md) にまとめた。外部公開の承認（ADR 0020 の G3）は所有者の判断とする。
 
 ## 構成（`sigil/hourglass/`）
 
@@ -74,4 +76,5 @@ scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場�
 - **段 2 の試験**（`sigil/hourtest/nettest.sigil`）は、注入時計の下で、決定 2 の表の境界（入力 47・48・1,232・1,233 バイト、応答 ≤ 要求、同時処理 256・257、受信 20・21 件と窓の境界、状態表 10,000 件、源 0・1・2・8・9、送信は 64 秒ちょうどから）、ポーリングの系列（64 → … → 1,024、失敗で 2 倍、64 に戻る）、KoD、要求との対応（1 度だけ・期限内）、途絶えとホールドオーバー、未同期の応答を確かめる。状態表 10,000 件の境界は評価器が遅いためネイティブ出力だけで実行する。
 - **段 3 の試験**（`sigil/hourtest/ntstest.sigil`）は、`AEAD_AES_SIV_CMAC_256`（RFC 5297 ベクタと改ざん検出）、X.509 チェーン・SAN・粗時刻誤差区間・CRL 失効・時計初期化失敗、TLS 1.3 ハンドシェイクと TLS Exporter、NTS-KE レコード・信頼範囲検証・cookie 鍵ローテーション、NTS 認証済み NTPv4（正常・認証子不正・再送・平文降格・応答長 ≤ 要求長・未同期・`NTSN`）、cookie 補充優先（`< 4`）とバックオフ（1 分〜1 時間）を確かめる。
 - **相互運用試験**（`tests/interop.py`・`tests/nts_interop.py`）は、127.0.0.1 の非特権ポートで、段 2（ntplib 0.4.0・Python サーバー）および段 3（pyOpenSSL TLS 1.3 + cryptography AESSIV の独立実装と `ntsked`・`ntsd`・`ntsq` の双方向、6 種の否定試験を含む）を確かめる。
-- **変異試験**（`tools/mutation_check.py`）は、実装を 95 か所壊して、そのたびに試験が落ちることを確かめる（試験の検出力）。
+- **第 5 段の試験**（`sigil/hourtest/stage5test.sigil`・`sigil/hourtest/stage5fuzz.sigil`・`tests/stage5_verify.py`）は、P2-3 残り（NTS-KE 遅い接続切断・レート制限・連続負荷）、P2-4（X.509 fail open 9 項目）、P2-7（TLS 1.3 厳密さ）、P2-8（秘密のファイル・FD 渡し・ライブ鍵更新と `NTSN` 回復）、P2-9（`aessiv` AD 空ベクタと性能実測）、遅延非対称・長時間オフラインと回復・うるう秒・60 秒ネイティブファジングを確かめる。
+- **変異試験**（`tools/mutation_check.py`）は、実装を 105 か所壊して、そのたびに試験が落ちることを確かめる（試験の検出力）。

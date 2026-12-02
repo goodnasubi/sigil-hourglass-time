@@ -1,0 +1,565 @@
+// NTS-KE（TCP + TLS 1.3）と NTS（UDP）のネットワーク入出力層（ADR 0074 決定 2・3・6）。
+// 既定の待受ポートは非特権の 5123（起動側が NTP UDP 123・NTS-KE TCP 4460 へ転送する）。
+
+module hourglass.ntsnet
+  targets server
+  trust none
+
+use hourglass.ntpclient.receive_utc_ns;
+use hourglass.ntpnet.honest_config;
+use hourglass.ntpserver.ServerConfig;
+use hourglass.ntpserver.inflight_new;
+use hourglass.ntpserver.new_rate;
+use hourglass.ntsclient.NtsClient;
+use hourglass.ntsclient.NtsReply;
+use hourglass.ntsclient.nts_reason_bad_packet;
+use hourglass.ntsclient.nts_reason_expired;
+use hourglass.ntsclient.on_nts_response;
+use hourglass.ntsclient.on_nts_timeout;
+use hourglass.ntsclient.prepare_nts_request;
+use hourglass.ntske.CookieKeyRing;
+use hourglass.ntske.NtsKeResult;
+use hourglass.ntske.build_ntske_request;
+use hourglass.ntske.handle_ntske_request;
+use hourglass.ntske.ntske_error_code;
+use hourglass.ntske.parse_ntske_response;
+use hourglass.ntsserver.handle_nts_datagram;
+use hourglass.sample.widen_bound;
+use hourglass.tls13.TlsClientDone;
+use hourglass.tls13.TlsError;
+use hourglass.tls13.TlsServerDone;
+use hourglass.tls13.TlsServerPending;
+use hourglass.tls13.client_build_hello;
+use hourglass.tls13.client_process_server_flight;
+use hourglass.tls13.ntske_export_keys;
+use hourglass.tls13.open_record;
+use hourglass.tls13.read_one_record;
+use hourglass.tls13.seal_record;
+use hourglass.tls13.server_finish_handshake;
+use hourglass.tls13.server_process_client_hello;
+use hourglass.tls13.tls_error_code;
+use hourglass.tls_x509.CoarseClock;
+use hourglass.tls_x509.x509_error_code;
+
+fn rand_bytes_or_err(n: Int) -> Result<Bytes, Int>
+  intent "指定バイト数の乱数を得る"
+  requires 1 <= n && n <= 65536
+  ensures none
+  effects random
+{
+  match random.bytes(n) {
+    Some(b) => {
+      if b.byte_len() == n {
+        return Ok(b);
+      }
+      return Err(1001);
+    }
+    None => {
+      return Err(1001);
+    }
+  }
+}
+
+fn tls_err_num(e: &TlsError) -> Int
+  intent "TlsError を診断用の整数コードへ写像する（証明書検証失敗は 200 + x509_code）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    TlsError.CertVerifyFailed(x) => 200 + x509_error_code(&x),
+    _ => 100 + tls_error_code(&e),
+  };
+}
+
+// ---- NTS-KE クライアント（TCP + TLS 1.3 + ALPN ntske/1 + TLS Exporter） ----
+
+fn ntske_exchange_after_handshake(conn: &mut TcpClient, rbuf: &mut Bytes, done: TlsClientDone, server_name: &String, allowed_hosts: &List<String>, default_ntp_port: Int) -> Result<(Secret, Secret, NtsKeResult), Int>
+  intent "TLS 1.3 ハンドシェイク完了後に NTS-KE 要求を送り応答を検証する"
+  requires 1 <= default_ntp_port && default_ntp_port <= 65535
+  ensures none
+  effects net.client, task.suspend
+{
+  let req_bytes = build_ntske_request();
+  match seal_record(&done.c_ap, 23, &req_bytes) {
+    Err(te) => {
+      return Err(1007);
+    }
+    Ok((unused_cap, req_rec)) => {
+      let mut out_flight = Bytes.with_capacity(done.client_finished_record.byte_len() + req_rec.byte_len());
+      out_flight.extend(&done.client_finished_record);
+      out_flight.extend(&req_rec);
+      match conn.write_all(&out_flight) {
+        Ok(u) => {}
+        Err(e) => {
+          return Err(1008);
+        }
+      }
+    }
+  }
+
+  let mut pos = done.consumed_bytes;
+  let mut s_ap = done.s_ap.clone();
+  let mut app_buf = Bytes.new();
+  let mut app_reads = 0;
+  while app_reads < 64 {
+    match read_one_record(&rbuf, pos) {
+      Ok((rt, rb, np)) => {
+        pos = np;
+        if rt == 20 {
+          // CCS 無視
+        } else if rt == 23 {
+          match open_record(&s_ap, &rb) {
+            Ok((next_k, itype, pt)) => {
+              s_ap = next_k;
+              if itype == 23 {
+                app_buf.extend(&pt);
+                match parse_ntske_response(&app_buf, &server_name, default_ntp_port, &allowed_hosts) {
+                  Ok(res) => {
+                    let (c2s, s2c) = ntske_export_keys(done.suite, &done.exporter_master_secret);
+                    return Ok((c2s, s2c, res));
+                  }
+                  Err(ke) => {
+                    if ntske_error_code(&ke) != 2 && ntske_error_code(&ke) != 1 {
+                      return Err(300 + ntske_error_code(&ke));
+                    }
+                  }
+                }
+              } else if itype == 21 {
+                app_reads = 64;
+              }
+            }
+            Err(te) => {
+              return Err(tls_err_num(&te));
+            }
+          }
+        } else if rt == 21 {
+          app_reads = 64;
+        }
+      }
+      Err(te) => {
+        match te {
+          TlsError.Incomplete => {
+            app_reads = app_reads + 1;
+            match conn.read(4096) {
+              Ok(chunk) => {
+                if chunk.byte_len() == 0 {
+                  app_reads = 64;
+                } else {
+                  rbuf.extend(&chunk);
+                }
+              }
+              Err(e) => {
+                app_reads = 64;
+              }
+            }
+          }
+          _ => {
+            return Err(tls_err_num(&te));
+          }
+        }
+      }
+    }
+  }
+  match parse_ntske_response(&app_buf, &server_name, default_ntp_port, &allowed_hosts) {
+    Ok(res) => {
+      let (c2s, s2c) = ntske_export_keys(done.suite, &done.exporter_master_secret);
+      return Ok((c2s, s2c, res));
+    }
+    Err(ke) => {
+      return Err(300 + ntske_error_code(&ke));
+    }
+  }
+}
+
+pub fn ntske_exchange(connect_host: &String, connect_port: Int, server_name: &String, allowed_hosts: &List<String>, trust_anchors: &List<Bytes>, crls: &List<Bytes>, clock_opt: &Option<CoarseClock>, default_ntp_port: Int) -> Result<(Secret, Secret, NtsKeResult), Int>
+  intent "NTS-KE サーバーへ TLS 1.3 (ALPN ntske/1) で接続し、C2S/S2C 鍵と cookie 一覧を取得する"
+  requires 1 <= connect_port && connect_port <= 65535 && 1 <= default_ntp_port && default_ntp_port <= 65535
+  ensures none
+  effects net.client, random, task.suspend
+{
+  let client_random = rand_bytes_or_err(32)?;
+  let eph_priv = rand_bytes_or_err(32)?;
+  let built = client_build_hello(&server_name, &client_random, &eph_priv);
+  if built.is_err() {
+    return Err(1002);
+  }
+  let (ch_rec, ch_msg) = built.unwrap_or((Bytes.new(), Bytes.new()));
+
+  match net.connect(&connect_host, connect_port) {
+    Err(e) => {
+      return Err(1003);
+    }
+    Ok(c) => {
+      let mut conn = c;
+      match conn.write_all(&ch_rec) {
+        Ok(u) => {}
+        Err(e) => {
+          return Err(1004);
+        }
+      }
+      let mut rbuf = Bytes.new();
+      let mut reads = 0;
+      while reads < 64 {
+        match client_process_server_flight(&ch_msg, &eph_priv, &rbuf, &server_name, &trust_anchors, &crls, &clock_opt) {
+          Ok(done) => {
+            return ntske_exchange_after_handshake(&mut conn, &mut rbuf, done, &server_name, &allowed_hosts, default_ntp_port);
+          }
+          Err(te) => {
+            match te {
+              TlsError.Incomplete => {
+                reads = reads + 1;
+                match conn.read(4096) {
+                  Ok(chunk) => {
+                    if chunk.byte_len() == 0 {
+                      return Err(1005);
+                    }
+                    rbuf.extend(&chunk);
+                  }
+                  Err(e) => {
+                    return Err(1005);
+                  }
+                }
+              }
+              _ => {
+                return Err(tls_err_num(&te));
+              }
+            }
+          }
+        }
+      }
+      return Err(1006);
+    }
+  }
+}
+
+// ---- NTS-KE サーバー（TCP + TLS 1.3） ----
+
+fn serve_ntske_after_finished(stream: &TcpStream, fbuf: &mut Bytes, done: TlsServerDone, ring: &CookieKeyRing, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>) -> Int
+  intent "Client Finished 完了後に NTS-KE 要求を復号し応答を返す"
+  requires none
+  ensures none
+  effects net.server, random, task.suspend
+{
+  let mut pos = done.consumed_bytes;
+  let mut c_ap = done.c_ap.clone();
+  let mut req_buf = Bytes.new();
+  let mut got_req = false;
+  let mut areads = 0;
+  while !got_req && areads < 16 {
+    match read_one_record(&fbuf, pos) {
+      Ok((rt, rb, np)) => {
+        pos = np;
+        if rt == 23 {
+          match open_record(&c_ap, &rb) {
+            Ok((nk, itype, pt)) => {
+              c_ap = nk;
+              if itype == 23 {
+                req_buf.extend(&pt);
+                if req_buf.byte_len() >= 4 {
+                  got_req = true;
+                }
+              }
+            }
+            Err(te) => {
+              return 0 - tls_err_num(&te);
+            }
+          }
+        }
+      }
+      Err(te) => {
+        match te {
+          TlsError.Incomplete => {
+            areads = areads + 1;
+            match stream.read(4096) {
+              Ok(chunk) => {
+                if chunk.byte_len() == 0 {
+                  return 0 - 7;
+                }
+                fbuf.extend(&chunk);
+              }
+              Err(e) => {
+                return 0 - 7;
+              }
+            }
+          }
+          _ => {
+            return 0 - tls_err_num(&te);
+          }
+        }
+      }
+    }
+  }
+
+  let (c2s, s2c) = ntske_export_keys(done.suite, &done.exporter_master_secret);
+  let mut nonces = List.new();
+  let mut ni = 0;
+  while ni < 8 {
+    match rand_bytes_or_err(16) {
+      Ok(nb) => {
+        nonces.push(nb);
+      }
+      Err(e) => {
+        return 0 - 8;
+      }
+    }
+    ni = ni + 1;
+  }
+  let resp_plain = handle_ntske_request(&req_buf, &ring, &c2s, &s2c, &nonces, &ntp_host_opt, &ntp_port_opt);
+  match seal_record(&done.s_ap, 23, &resp_plain) {
+    Err(te) => {
+      return 0 - 9;
+    }
+    Ok((next_sap, resp_rec)) => {
+      let mut cn = Bytes.with_capacity(2);
+      cn.push(1);
+      cn.push(0);
+      let mut out = resp_rec;
+      match seal_record(&next_sap, 21, &cn) {
+        Ok((u, cn_rec)) => {
+          out.extend(&cn_rec);
+        }
+        Err(e) => {}
+      }
+      match stream.write_all(&out) {
+        Ok(u) => {}
+        Err(e) => {
+          return 0 - 10;
+        }
+      }
+      match stream.shutdown() {
+        Ok(u) => {}
+        Err(e) => {}
+      }
+      return 0;
+    }
+  }
+}
+
+fn serve_ntske_after_ch(stream: &TcpStream, pend: TlsServerPending, ring: &CookieKeyRing, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>) -> Int
+  intent "Server Flight 送信後に Client Finished を待つ"
+  requires none
+  ensures none
+  effects net.server, random, task.suspend
+{
+  match stream.write_all(&pend.server_flight_bytes) {
+    Ok(u) => {}
+    Err(e) => {
+      return 0 - 4;
+    }
+  }
+  let mut fbuf = Bytes.new();
+  let mut freads = 0;
+  while freads < 16 {
+    match server_finish_handshake(&pend, &fbuf) {
+      Ok(done) => {
+        return serve_ntske_after_finished(&stream, &mut fbuf, done, &ring, &ntp_host_opt, &ntp_port_opt);
+      }
+      Err(te) => {
+        match te {
+          TlsError.Incomplete => {
+            freads = freads + 1;
+            match stream.read(4096) {
+              Ok(chunk) => {
+                if chunk.byte_len() == 0 {
+                  return 0 - 5;
+                }
+                fbuf.extend(&chunk);
+              }
+              Err(e) => {
+                return 0 - 5;
+              }
+            }
+          }
+          _ => {
+            return 0 - tls_err_num(&te);
+          }
+        }
+      }
+    }
+  }
+  return 0 - 6;
+}
+
+fn handle_one_ntske_conn(stream: &TcpStream, cert_chain_ders: &List<Bytes>, server_ecdsa_priv: &Bytes, ring: &CookieKeyRing, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>) -> Int
+  intent "NTS-KE 接続 1 件を処理して 0（成功）または負のエラーを返す"
+  requires none
+  ensures none
+  effects net.server, random, task.suspend
+{
+  let srv_rand_r = rand_bytes_or_err(32);
+  let eph_r = rand_bytes_or_err(32);
+  if srv_rand_r.is_err() || eph_r.is_err() {
+    return 0 - 1;
+  }
+  let srv_rand = srv_rand_r.unwrap_or(Bytes.new());
+  let eph_priv = eph_r.unwrap_or(Bytes.new());
+
+  let mut cbuf = Bytes.new();
+  let mut reads = 0;
+  while reads < 16 {
+    match server_process_client_hello(&cbuf, &srv_rand, &eph_priv, &cert_chain_ders, &server_ecdsa_priv) {
+      Ok(pend) => {
+        return serve_ntske_after_ch(&stream, pend, &ring, &ntp_host_opt, &ntp_port_opt);
+      }
+      Err(te) => {
+        match te {
+          TlsError.Incomplete => {
+            reads = reads + 1;
+            match stream.read(4096) {
+              Ok(chunk) => {
+                if chunk.byte_len() == 0 {
+                  return 0 - 2;
+                }
+                cbuf.extend(&chunk);
+              }
+              Err(e) => {
+                return 0 - 2;
+              }
+            }
+          }
+          _ => {
+            return 0 - tls_err_num(&te);
+          }
+        }
+      }
+    }
+  }
+  return 0 - 3;
+}
+
+pub fn ntske_serve_loop(listener: &TcpListener, cert_chain_ders: &List<Bytes>, server_ecdsa_priv: &Bytes, ring: &CookieKeyRing, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>, budget: Int) -> Int
+  intent "NTS-KE 接続を受け付けて処理するループ（budget 件で戻る。負なら継続）"
+  requires none
+  ensures none
+  effects net.server, random, task.suspend
+{
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match listener.accept() {
+      Ok(stream) => {
+        fails = 0;
+        handled = handled + 1;
+        let unused = handle_one_ntske_conn(&stream, &cert_chain_ders, &server_ecdsa_priv, &ring, &ntp_host_opt, &ntp_port_opt);
+      }
+      Err(e) => {
+        fails = fails + 1;
+      }
+    }
+  }
+  return handled;
+}
+
+// ---- NTS 認証済み UDP サーバー ----
+
+pub fn nts_serve_loop(sock: &mut UdpSocket, cfg: &ServerConfig, ring: &CookieKeyRing, budget: Int) -> Int
+  intent "NTS 認証済み NTPv4 要求を受け付けて応答するループ（budget 件で戻る）"
+  requires none
+  ensures none
+  effects clock, net.server, random, task.suspend
+{
+  let c = honest_config(&cfg);
+  let mut rate = new_rate(&c);
+  let mut inflight = inflight_new(c.max_inflight);
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match sock.recv_from(c.udp_max) {
+      Ok((data, host, port)) => {
+        fails = 0;
+        handled = handled + 1;
+        let now = clock.monotonic_nanos().unwrap_or(0);
+        let utc = clock.unix_seconds().unwrap_or(0) * 1000000000;
+        let rn = random.bytes(16).unwrap_or(Bytes.new());
+        let mut cnonces = List.new();
+        let mut ni = 0;
+        while ni < 8 {
+          cnonces.push(random.bytes(16).unwrap_or(Bytes.new()));
+          ni = ni + 1;
+        }
+        match handle_nts_datagram(&c, &ring, &mut rate, &mut inflight, &data, &host, now, utc, utc, &rn, &cnonces) {
+          Some(out) => {
+            match sock.send_to(&out, &host, port) {
+              Ok(u) => {}
+              Err(e) => {}
+            }
+          }
+          None => {}
+        }
+      }
+      Err(e) => {
+        match e {
+          UdpReceiveError.DatagramTooLarge => {
+            handled = handled + 1;
+          }
+          UdpReceiveError.Closed => {
+            fails = 1000;
+          }
+          _ => {
+            fails = fails + 1;
+          }
+        }
+      }
+    }
+  }
+  return handled;
+}
+
+// ---- NTS 認証済み UDP クライアント 1 回問い合わせ ----
+
+pub fn nts_ask_once(c: &NtsClient, host: &String, port: Int, wait_ms: Int, pivot_secs: Int, max_delay_ns: Int) -> (NtsClient, NtsReply)
+  intent "NTS 認証済み NTP 要求を UDP で 1 回送信し、応答を検証して返す"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, random, task.spawn, task.suspend
+{
+  let now = clock.monotonic_nanos().unwrap_or(0);
+  let utc = clock.unix_seconds().unwrap_or(0) * 1000000000 + 500000000;
+  let uid = random.bytes(32).unwrap_or(Bytes.new());
+  let nonce16 = random.bytes(16).unwrap_or(Bytes.new());
+  match prepare_nts_request(&c, now, utc, now % 1024, &uid, &nonce16) {
+    Err(e) => {
+      return (c.clone(), NtsReply.Rejected(nts_reason_bad_packet()));
+    }
+    Ok((sent, wire)) => {
+      match net.udp_open() {
+        Ok(uc) => {
+          let mut cl = uc;
+          match cl.send_to(&wire, &host, port) {
+            Ok(u) => {}
+            Err(e) => {
+              return (on_nts_timeout(&sent, now), NtsReply.Rejected(nts_reason_bad_packet()));
+            }
+          }
+          let got = task.timeout(wait_ms, || cl.recv_from(1232));
+          let now2 = clock.monotonic_nanos().unwrap_or(0);
+          let utc2 = receive_utc_ns(utc, now2 - now);
+          match got {
+            Some(r) => {
+              match r {
+                Ok((data, h, pt)) => {
+                  let (c2, rep) = on_nts_response(&sent, &data, now2, utc2, pivot_secs, max_delay_ns);
+                  return match rep {
+                    NtsReply.Measured(m, l, s) => (c2, NtsReply.Measured(widen_bound(&m, 1000000000), l, s)),
+                    NtsReply.NeedNtsKe(code) => (c2, NtsReply.NeedNtsKe(code)),
+                    NtsReply.Rejected(code) => (c2, NtsReply.Rejected(code)),
+                  };
+                }
+                Err(e) => {
+                  return (on_nts_timeout(&sent, now2), NtsReply.Rejected(nts_reason_expired()));
+                }
+              }
+            }
+            None => {
+              return (on_nts_timeout(&sent, now2), NtsReply.Rejected(nts_reason_expired()));
+            }
+          }
+        }
+        Err(e) => {
+          return (on_nts_timeout(&sent, now), NtsReply.Rejected(nts_reason_bad_packet()));
+        }
+      }
+    }
+  }
+}

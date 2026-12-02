@@ -1,0 +1,974 @@
+// X.509 v3 証明書チェーン・SAN・粗時刻誤差区間・X.509 v2 CRL 失効の検証（ADR 0074 決定 3）。
+// 起動時の粗時刻の誤差区間 [lower, upper] 全体で証明書の有効期間を検証できない場合は拒否する。
+// 証明書の時刻検証を省く経路は一切設けない。
+
+module hourglass.tls_x509
+  targets server
+  trust none
+
+// 起動時の粗時刻（誤差付きの区間 [lower_unix_secs, upper_unix_secs]、Unix 秒）。
+pub struct CoarseClock {
+  lower_unix_secs: Int,
+  upper_unix_secs: Int,
+}
+
+pub fn new_coarse_clock(estimate_unix_secs: Int, error_bound_secs: Int) -> Option<CoarseClock>
+  intent "推定 Unix 秒と非負の誤差上限（秒）から粗時刻区間を作る"
+  requires none
+  ensures none
+  effects none
+{
+  if estimate_unix_secs <= 0 || error_bound_secs < 0 {
+    return None;
+  }
+  let lo = estimate_unix_secs - error_bound_secs;
+  let hi = estimate_unix_secs + error_bound_secs;
+  if lo <= 0 || hi < lo {
+    return None;
+  }
+  return Some(CoarseClock { lower_unix_secs: lo, upper_unix_secs: hi });
+}
+
+pub enum X509Error {
+  Asn1Error,
+  CertTooLarge,
+  InvalidVersion,
+  UnsupportedAlgorithm,
+  InvalidSignature,
+  InvalidPublicKey,
+  ClockInitFailed,
+  CertNotYetValid,
+  CertExpired,
+  UntrustedIssuer,
+  NotCa,
+  HostnameMismatch,
+  CertRevoked,
+  BadCrl,
+  ChainEmpty,
+  ChainTooLong,
+}
+
+pub fn x509_error_code(e: &X509Error) -> Int
+  intent "X509Error の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 16
+  effects none
+{
+  return match e {
+    X509Error.Asn1Error => 1,
+    X509Error.CertTooLarge => 2,
+    X509Error.InvalidVersion => 3,
+    X509Error.UnsupportedAlgorithm => 4,
+    X509Error.InvalidSignature => 5,
+    X509Error.InvalidPublicKey => 6,
+    X509Error.ClockInitFailed => 7,
+    X509Error.CertNotYetValid => 8,
+    X509Error.CertExpired => 9,
+    X509Error.UntrustedIssuer => 10,
+    X509Error.NotCa => 11,
+    X509Error.HostnameMismatch => 12,
+    X509Error.CertRevoked => 13,
+    X509Error.BadCrl => 14,
+    X509Error.ChainEmpty => 15,
+    X509Error.ChainTooLong => 16,
+  };
+}
+
+pub struct ParsedCert {
+  tbs_raw: Bytes,
+  serial: Bytes,
+  issuer_der: Bytes,
+  subject_der: Bytes,
+  not_before: Int,
+  not_after: Int,
+  public_key: Bytes,
+  sig_der: Bytes,
+  is_ca: Bool,
+  san_names: List<String>,
+}
+
+pub struct ParsedCrl {
+  tbs_raw: Bytes,
+  issuer_der: Bytes,
+  sig_der: Bytes,
+  revoked_serials: List<Bytes>,
+}
+
+struct Tlv {
+  tag: Int,
+  start: Int,
+  content_start: Int,
+  end: Int,
+}
+
+fn bytes_eq(a: &Bytes, b: &Bytes) -> Bool
+  intent "2 つの Bytes が等しいか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if a.byte_len() != b.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.byte_len() {
+    if a.get(i).unwrap_or(0) != b.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn read_tlv(data: &Bytes, pos: Int, limit: Int) -> Result<Tlv, X509Error>
+  intent "DER の TLV 要素を 1 つ読む（非最短長・不定長・範囲外は拒否）"
+  requires 0 <= pos && pos <= limit && limit <= data.byte_len()
+  ensures none
+  effects none
+{
+  if pos + 2 > limit {
+    return Err(X509Error.Asn1Error);
+  }
+  let tag = data.get(pos).unwrap_or(0);
+  let len_b = data.get(pos + 1).unwrap_or(0);
+  if len_b == 128 {
+    return Err(X509Error.Asn1Error);
+  }
+  let mut content_start = pos + 2;
+  let mut len = len_b;
+  if len_b >= 128 {
+    let nbytes = len_b - 128;
+    if nbytes == 0 || nbytes > 3 || pos + 2 + nbytes > limit {
+      return Err(X509Error.Asn1Error);
+    }
+    let first = data.get(pos + 2).unwrap_or(0);
+    if first == 0 {
+      return Err(X509Error.Asn1Error);
+    }
+    len = 0;
+    let mut i = 0;
+    while i < nbytes {
+      len = len * 256 + data.get(pos + 2 + i).unwrap_or(0);
+      i = i + 1;
+    }
+    if len < 128 {
+      return Err(X509Error.Asn1Error);
+    }
+    content_start = pos + 2 + nbytes;
+  }
+  let end = content_start + len;
+  if end > limit {
+    return Err(X509Error.Asn1Error);
+  }
+  return Ok(Tlv { tag: tag, start: pos, content_start: content_start, end: end });
+}
+
+fn read_children(data: &Bytes, start: Int, end: Int) -> Result<List<Tlv>, X509Error>
+  intent "複合要素の子 TLV をすべて読む"
+  requires 0 <= start && start <= end && end <= data.byte_len()
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut p = start;
+  while p < end {
+    let t = read_tlv(&data, p, end)?;
+    p = t.end;
+    out.push(t);
+  }
+  return Ok(out);
+}
+
+fn slice_bytes(data: &Bytes, start: Int, end: Int) -> Result<Bytes, X509Error>
+  intent "範囲のバイト列を切り出す"
+  requires none
+  ensures none
+  effects none
+{
+  return data.slice(start, end).map_err(|e| X509Error.Asn1Error);
+}
+
+// OID 定義
+fn oid_ecdsa_sha256() -> Bytes
+  intent "ecdsa-with-SHA256 (1.2.840.10045.4.3.2)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(8);
+  b.push(42);
+  b.push(134);
+  b.push(72);
+  b.push(206);
+  b.push(61);
+  b.push(4);
+  b.push(3);
+  b.push(2);
+  return b;
+}
+
+fn oid_ec_public_key() -> Bytes
+  intent "id-ecPublicKey (1.2.840.10045.2.1)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(7);
+  b.push(42);
+  b.push(134);
+  b.push(72);
+  b.push(206);
+  b.push(61);
+  b.push(2);
+  b.push(1);
+  return b;
+}
+
+fn oid_secp256r1() -> Bytes
+  intent "secp256r1 (1.2.840.10045.3.1.7)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(8);
+  b.push(42);
+  b.push(134);
+  b.push(72);
+  b.push(206);
+  b.push(61);
+  b.push(3);
+  b.push(1);
+  b.push(7);
+  return b;
+}
+
+fn oid_san() -> Bytes
+  intent "subjectAltName (2.5.29.17)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(17);
+  return b;
+}
+
+fn oid_basic_constraints() -> Bytes
+  intent "basicConstraints (2.5.29.19)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(19);
+  return b;
+}
+
+fn check_ecdsa_sha256_alg(data: &Bytes, t: &Tlv) -> Result<Int, X509Error>
+  intent "AlgorithmIdentifier が ecdsa-with-SHA256 であることを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  if t.tag != 48 {
+    return Err(X509Error.Asn1Error);
+  }
+  let kids = read_children(&data, t.content_start, t.end)?;
+  if kids.len() < 1 {
+    return Err(X509Error.Asn1Error);
+  }
+  let oid_t = kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if oid_t.tag != 6 {
+    return Err(X509Error.Asn1Error);
+  }
+  let oid = slice_bytes(&data, oid_t.content_start, oid_t.end)?;
+  if !bytes_eq(&oid, &oid_ecdsa_sha256()) {
+    return Err(X509Error.UnsupportedAlgorithm);
+  }
+  return Ok(0);
+}
+
+// ---- 日時変換（UTCTime / GeneralizedTime -> Unix 秒） ----
+
+fn parse_2digits(data: &Bytes, p: Int) -> Result<Int, X509Error>
+  intent "ASCII 数字 2 桁を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let a = data.get(p).unwrap_or(0);
+  let b = data.get(p + 1).unwrap_or(0);
+  if a < 48 || a > 57 || b < 48 || b > 57 {
+    return Err(X509Error.Asn1Error);
+  }
+  return Ok((a - 48) * 10 + (b - 48));
+}
+
+fn is_leap_year(y: Int) -> Bool
+  intent "グレゴリオ暦のうるう年判定"
+  requires none
+  ensures none
+  effects none
+{
+  return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+fn days_in_month(y: Int, m: Int) -> Int
+  intent "月の日数"
+  requires 1 <= m && m <= 12
+  ensures none
+  effects none
+{
+  if m == 2 {
+    if is_leap_year(y) {
+      return 29;
+    }
+    return 28;
+  }
+  if m == 4 || m == 6 || m == 9 || m == 11 {
+    return 30;
+  }
+  return 31;
+}
+
+fn ymd_hms_to_unix(y: Int, m: Int, d: Int, hh: Int, mm: Int, ss: Int) -> Result<Int, X509Error>
+  intent "UTC 日時を Unix 秒へ変換する（1970..2099）"
+  requires none
+  ensures none
+  effects none
+{
+  if y < 1970 || y > 2099 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+    return Err(X509Error.Asn1Error);
+  }
+  let mut days = 0;
+  let mut yr = 1970;
+  while yr < y {
+    if is_leap_year(yr) {
+      days = days + 366;
+    } else {
+      days = days + 365;
+    }
+    yr = yr + 1;
+  }
+  let mut mo = 1;
+  while mo < m {
+    days = days + days_in_month(y, mo);
+    mo = mo + 1;
+  }
+  days = days + (d - 1);
+  return Ok(days * 86400 + hh * 3600 + mm * 60 + ss);
+}
+
+fn parse_asn1_time(data: &Bytes, t: &Tlv) -> Result<Int, X509Error>
+  intent "UTCTime (0x17) または GeneralizedTime (0x18) を Unix 秒にする"
+  requires none
+  ensures none
+  effects none
+{
+  let len = t.end - t.content_start;
+  if t.tag == 23 {
+    // YYMMDDHHMMSSZ (13 バイト)
+    if len != 13 || data.get(t.content_start + 12).unwrap_or(0) != 90 {
+      return Err(X509Error.Asn1Error);
+    }
+    let yy = parse_2digits(&data, t.content_start)?;
+    let mut y = 2000 + yy;
+    if yy >= 50 {
+      y = 1900 + yy;
+    }
+    let m = parse_2digits(&data, t.content_start + 2)?;
+    let d = parse_2digits(&data, t.content_start + 4)?;
+    let hh = parse_2digits(&data, t.content_start + 6)?;
+    let mm = parse_2digits(&data, t.content_start + 8)?;
+    let ss = parse_2digits(&data, t.content_start + 10)?;
+    return ymd_hms_to_unix(y, m, d, hh, mm, ss);
+  }
+  if t.tag == 24 {
+    // YYYYMMDDHHMMSSZ (15 バイト)
+    if len != 15 || data.get(t.content_start + 14).unwrap_or(0) != 90 {
+      return Err(X509Error.Asn1Error);
+    }
+    let y = parse_2digits(&data, t.content_start)? * 100 + parse_2digits(&data, t.content_start + 2)?;
+    let m = parse_2digits(&data, t.content_start + 4)?;
+    let d = parse_2digits(&data, t.content_start + 6)?;
+    let hh = parse_2digits(&data, t.content_start + 8)?;
+    let mm = parse_2digits(&data, t.content_start + 10)?;
+    let ss = parse_2digits(&data, t.content_start + 12)?;
+    return ymd_hms_to_unix(y, m, d, hh, mm, ss);
+  }
+  return Err(X509Error.Asn1Error);
+}
+
+fn push_byte_dec(out: &mut Bytes, v: Int) -> Int
+  intent "0..255 の整数を 10 進 ASCII バイトとして追記する"
+  requires 0 <= v && v <= 255
+  ensures none
+  effects none
+{
+  if v >= 100 {
+    out.push(48 + v / 100);
+    out.push(48 + v / 10 % 10);
+    out.push(48 + v % 10);
+  } else if v >= 10 {
+    out.push(48 + v / 10);
+    out.push(48 + v % 10);
+  } else {
+    out.push(48 + v);
+  }
+  return 0;
+}
+
+fn ipv4_to_string(b: &Bytes) -> String
+  intent "4 バイトの IPv4 アドレスをドット区切り文字列にする"
+  requires b.byte_len() == 4
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(15);
+  push_byte_dec(&mut out, b.get(0).unwrap_or(0));
+  out.push(46);
+  push_byte_dec(&mut out, b.get(1).unwrap_or(0));
+  out.push(46);
+  push_byte_dec(&mut out, b.get(2).unwrap_or(0));
+  out.push(46);
+  push_byte_dec(&mut out, b.get(3).unwrap_or(0));
+  return out.to_string_utf8().unwrap_or("0.0.0.0");
+}
+
+fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>), X509Error>
+  intent "X.509 v3 拡張から basicConstraints (cA) と SAN (dNSName / iPAddress) を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut is_ca = false;
+  let mut sans = List.new();
+  let seq_t = read_tlv(&data, ext_wrap.content_start, ext_wrap.end)?;
+  if seq_t.tag != 48 || seq_t.end != ext_wrap.end {
+    return Err(X509Error.Asn1Error);
+  }
+  let exts = read_children(&data, seq_t.content_start, seq_t.end)?;
+  let mut i = 0;
+  while i < exts.len() {
+    let ext = exts.get(i).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if ext.tag != 48 {
+      return Err(X509Error.Asn1Error);
+    }
+    let fields = read_children(&data, ext.content_start, ext.end)?;
+    if fields.len() < 2 || fields.len() > 3 {
+      return Err(X509Error.Asn1Error);
+    }
+    let oid_t = fields.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if oid_t.tag != 6 {
+      return Err(X509Error.Asn1Error);
+    }
+    let oid = slice_bytes(&data, oid_t.content_start, oid_t.end)?;
+    let val_idx = fields.len() - 1;
+    let val_t = fields.get(val_idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if val_t.tag != 4 {
+      return Err(X509Error.Asn1Error);
+    }
+    if bytes_eq(&oid, &oid_basic_constraints()) {
+      let bc_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if bc_seq.tag != 48 {
+        return Err(X509Error.Asn1Error);
+      }
+      let bc_kids = read_children(&data, bc_seq.content_start, bc_seq.end)?;
+      if bc_kids.len() >= 1 {
+        let first = bc_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if first.tag == 1 && first.end - first.content_start == 1 {
+          if data.get(first.content_start).unwrap_or(0) != 0 {
+            is_ca = true;
+          }
+        }
+      }
+    } else if bytes_eq(&oid, &oid_san()) {
+      let san_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if san_seq.tag != 48 {
+        return Err(X509Error.Asn1Error);
+      }
+      let names = read_children(&data, san_seq.content_start, san_seq.end)?;
+      let mut j = 0;
+      while j < names.len() {
+        let nt = names.get(j).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if nt.tag == 130 {
+          // dNSName (IA5String)
+          let nb = slice_bytes(&data, nt.content_start, nt.end)?;
+          match nb.to_string_utf8() {
+            Ok(s) => {
+              sans.push(s);
+            }
+            Err(e) => {
+              return Err(X509Error.Asn1Error);
+            }
+          }
+        } else if nt.tag == 135 && nt.end - nt.content_start == 4 {
+          // iPAddress (IPv4)
+          let ipb = slice_bytes(&data, nt.content_start, nt.end)?;
+          sans.push(ipv4_to_string(&ipb));
+        }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return Ok((is_ca, sans));
+}
+
+pub fn parse_cert(der: &Bytes) -> Result<ParsedCert, X509Error>
+  intent "DER 符号化 X.509 v3 証明書（ECDSA P-256）をパースする"
+  requires none
+  ensures none
+  effects none
+{
+  if der.byte_len() == 0 || der.byte_len() > 16384 {
+    return Err(X509Error.CertTooLarge);
+  }
+  let top = read_tlv(&der, 0, der.byte_len())?;
+  if top.tag != 48 || top.end != der.byte_len() {
+    return Err(X509Error.Asn1Error);
+  }
+  let top_kids = read_children(&der, top.content_start, top.end)?;
+  if top_kids.len() != 3 {
+    return Err(X509Error.Asn1Error);
+  }
+  let tbs_t = top_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let sig_alg_t = top_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let sig_val_t = top_kids.get(2).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if tbs_t.tag != 48 || sig_val_t.tag != 3 {
+    return Err(X509Error.Asn1Error);
+  }
+  check_ecdsa_sha256_alg(&der, &sig_alg_t)?;
+  if sig_val_t.end - sig_val_t.content_start < 2 || der.get(sig_val_t.content_start).unwrap_or(1) != 0 {
+    return Err(X509Error.InvalidSignature);
+  }
+  let sig_der = slice_bytes(&der, sig_val_t.content_start + 1, sig_val_t.end)?;
+  let tbs_raw = slice_bytes(&der, tbs_t.start, tbs_t.end)?;
+
+  let tbs_kids = read_children(&der, tbs_t.content_start, tbs_t.end)?;
+  if tbs_kids.len() < 7 {
+    return Err(X509Error.Asn1Error);
+  }
+  // [0] EXPLICIT version = 2 (v3)
+  let ver_wrap = tbs_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if ver_wrap.tag != 160 {
+    return Err(X509Error.InvalidVersion);
+  }
+  let ver_t = read_tlv(&der, ver_wrap.content_start, ver_wrap.end)?;
+  if ver_t.tag != 2 || ver_t.end - ver_t.content_start != 1 || der.get(ver_t.content_start).unwrap_or(0) != 2 {
+    return Err(X509Error.InvalidVersion);
+  }
+  let ser_t = tbs_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if ser_t.tag != 2 || ser_t.end == ser_t.content_start {
+    return Err(X509Error.Asn1Error);
+  }
+  let serial = slice_bytes(&der, ser_t.content_start, ser_t.end)?;
+
+  let inner_alg_t = tbs_kids.get(2).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  check_ecdsa_sha256_alg(&der, &inner_alg_t)?;
+
+  let issuer_t = tbs_kids.get(3).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if issuer_t.tag != 48 {
+    return Err(X509Error.Asn1Error);
+  }
+  let issuer_der = slice_bytes(&der, issuer_t.start, issuer_t.end)?;
+
+  let val_t = tbs_kids.get(4).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if val_t.tag != 48 {
+    return Err(X509Error.Asn1Error);
+  }
+  let val_kids = read_children(&der, val_t.content_start, val_t.end)?;
+  if val_kids.len() != 2 {
+    return Err(X509Error.Asn1Error);
+  }
+  let nb_t = val_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let na_t = val_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let not_before = parse_asn1_time(&der, &nb_t)?;
+  let not_after = parse_asn1_time(&der, &na_t)?;
+  if not_after < not_before {
+    return Err(X509Error.Asn1Error);
+  }
+
+  let subj_t = tbs_kids.get(5).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if subj_t.tag != 48 {
+    return Err(X509Error.Asn1Error);
+  }
+  let subject_der = slice_bytes(&der, subj_t.start, subj_t.end)?;
+
+  // subjectPublicKeyInfo
+  let spki_t = tbs_kids.get(6).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if spki_t.tag != 48 {
+    return Err(X509Error.Asn1Error);
+  }
+  let spki_kids = read_children(&der, spki_t.content_start, spki_t.end)?;
+  if spki_kids.len() != 2 {
+    return Err(X509Error.Asn1Error);
+  }
+  let alg_t = spki_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let pk_t = spki_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if alg_t.tag != 48 || pk_t.tag != 3 {
+    return Err(X509Error.Asn1Error);
+  }
+  let alg_kids = read_children(&der, alg_t.content_start, alg_t.end)?;
+  if alg_kids.len() != 2 {
+    return Err(X509Error.UnsupportedAlgorithm);
+  }
+  let a0 = alg_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let a1 = alg_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if a0.tag != 6 || a1.tag != 6 {
+    return Err(X509Error.UnsupportedAlgorithm);
+  }
+  if !bytes_eq(&slice_bytes(&der, a0.content_start, a0.end)?, &oid_ec_public_key()) {
+    return Err(X509Error.UnsupportedAlgorithm);
+  }
+  if !bytes_eq(&slice_bytes(&der, a1.content_start, a1.end)?, &oid_secp256r1()) {
+    return Err(X509Error.UnsupportedAlgorithm);
+  }
+  if pk_t.end - pk_t.content_start != 66 || der.get(pk_t.content_start).unwrap_or(1) != 0 {
+    return Err(X509Error.InvalidPublicKey);
+  }
+  let public_key = slice_bytes(&der, pk_t.content_start + 1, pk_t.end)?;
+
+  let mut is_ca = false;
+  let mut san_names = List.new();
+  let mut idx = 7;
+  while idx < tbs_kids.len() {
+    let cur = tbs_kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if cur.tag == 163 {
+      let (ca, sans) = parse_extensions(&der, &cur)?;
+      is_ca = ca;
+      san_names = sans;
+    }
+    idx = idx + 1;
+  }
+
+  return Ok(ParsedCert { tbs_raw: tbs_raw, serial: serial, issuer_der: issuer_der, subject_der: subject_der, not_before: not_before, not_after: not_after, public_key: public_key, sig_der: sig_der, is_ca: is_ca, san_names: san_names });
+}
+
+// X.509 v2 CRL パース（RFC 5280 §5.1）
+pub fn parse_crl(der: &Bytes) -> Result<ParsedCrl, X509Error>
+  intent "DER 符号化 X.509 CRL をパースする"
+  requires none
+  ensures none
+  effects none
+{
+  if der.byte_len() == 0 || der.byte_len() > 65536 {
+    return Err(X509Error.BadCrl);
+  }
+  let top = read_tlv(&der, 0, der.byte_len()).map_err(|e| X509Error.BadCrl)?;
+  if top.tag != 48 || top.end != der.byte_len() {
+    return Err(X509Error.BadCrl);
+  }
+  let top_kids = read_children(&der, top.content_start, top.end).map_err(|e| X509Error.BadCrl)?;
+  if top_kids.len() != 3 {
+    return Err(X509Error.BadCrl);
+  }
+  let tbs_t = top_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let sig_alg_t = top_kids.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let sig_val_t = top_kids.get(2).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if tbs_t.tag != 48 || sig_val_t.tag != 3 {
+    return Err(X509Error.BadCrl);
+  }
+  check_ecdsa_sha256_alg(&der, &sig_alg_t).map_err(|e| X509Error.BadCrl)?;
+  if sig_val_t.end - sig_val_t.content_start < 2 || der.get(sig_val_t.content_start).unwrap_or(1) != 0 {
+    return Err(X509Error.BadCrl);
+  }
+  let sig_der = slice_bytes(&der, sig_val_t.content_start + 1, sig_val_t.end).map_err(|e| X509Error.BadCrl)?;
+  let tbs_raw = slice_bytes(&der, tbs_t.start, tbs_t.end).map_err(|e| X509Error.BadCrl)?;
+
+  let kids = read_children(&der, tbs_t.content_start, tbs_t.end).map_err(|e| X509Error.BadCrl)?;
+  if kids.len() < 3 {
+    return Err(X509Error.BadCrl);
+  }
+  let mut idx = 0;
+  let first = kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if first.tag == 2 {
+    idx = 1;
+  }
+  if idx + 2 >= kids.len() {
+    return Err(X509Error.BadCrl);
+  }
+  let inner_alg = kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  check_ecdsa_sha256_alg(&der, &inner_alg).map_err(|e| X509Error.BadCrl)?;
+  let issuer_t = kids.get(idx + 1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  if issuer_t.tag != 48 {
+    return Err(X509Error.BadCrl);
+  }
+  let issuer_der = slice_bytes(&der, issuer_t.start, issuer_t.end).map_err(|e| X509Error.BadCrl)?;
+  // thisUpdate をスキップ
+  idx = idx + 3;
+  // 任意で nextUpdate (UTCTime or GeneralizedTime) をスキップ
+  if idx < kids.len() {
+    let maybe_next = kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if maybe_next.tag == 23 || maybe_next.tag == 24 {
+      idx = idx + 1;
+    }
+  }
+  let mut revoked = List.new();
+  if idx < kids.len() {
+    let maybe_rev = kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+    if maybe_rev.tag == 48 {
+      let entries = read_children(&der, maybe_rev.content_start, maybe_rev.end).map_err(|e| X509Error.BadCrl)?;
+      let mut j = 0;
+      while j < entries.len() {
+        let ent = entries.get(j).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if ent.tag != 48 {
+          return Err(X509Error.BadCrl);
+        }
+        let ekids = read_children(&der, ent.content_start, ent.end).map_err(|e| X509Error.BadCrl)?;
+        if ekids.len() < 1 {
+          return Err(X509Error.BadCrl);
+        }
+        let ser_t = ekids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if ser_t.tag != 2 {
+          return Err(X509Error.BadCrl);
+        }
+        revoked.push(slice_bytes(&der, ser_t.content_start, ser_t.end).map_err(|e| X509Error.BadCrl)?);
+        j = j + 1;
+      }
+    }
+  }
+  return Ok(ParsedCrl { tbs_raw: tbs_raw, issuer_der: issuer_der, sig_der: sig_der, revoked_serials: revoked });
+}
+
+// ---- SAN ホスト名照合 ----
+
+fn to_ascii_lower(b: &Bytes) -> Bytes
+  intent "ASCII 英大文字を小文字にする"
+  requires none
+  ensures result.byte_len() == b.byte_len()
+  effects none
+{
+  let mut out = Bytes.with_capacity(b.byte_len());
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c >= 65 && c <= 90 {
+      out.push(c + 32);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn match_hostname(pattern: &String, host: &String) -> Bool
+  intent "SAN パターン（完全一致または先頭ワイルドカード *.example.com）が設定名に一致するか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let pb = to_ascii_lower(&pattern.as_bytes());
+  let hb = to_ascii_lower(&host.as_bytes());
+  if pb.byte_len() == 0 || hb.byte_len() == 0 {
+    return false;
+  }
+  if bytes_eq(&pb, &hb) {
+    return true;
+  }
+  // *.suffix のみ許可（単一ラベルのみ、suffix にドットを 1 つ以上含む）
+  if pb.byte_len() >= 4 && pb.get(0).unwrap_or(0) == 42 && pb.get(1).unwrap_or(0) == 46 {
+    let suffix_len = pb.byte_len() - 1;  // ".example.com"
+    if hb.byte_len() <= suffix_len {
+      return false;
+    }
+    let label_len = hb.byte_len() - suffix_len;
+    // 先頭ラベルにドットが含まれてはならない
+    let mut i = 0;
+    while i < label_len {
+      if hb.get(i).unwrap_or(0) == 46 {
+        return false;
+      }
+      i = i + 1;
+    }
+    // suffix にドットが 2 つ以上（先頭ドット + ドメイン内ドット）あること
+    let mut dots = 0;
+    let mut j = 0;
+    while j < suffix_len {
+      let c = pb.get(1 + j).unwrap_or(0);
+      if c == 46 {
+        dots = dots + 1;
+      }
+      if hb.get(label_len + j).unwrap_or(0) != c {
+        return false;
+      }
+      j = j + 1;
+    }
+    return dots >= 2;
+  }
+  return false;
+}
+
+fn check_validity_coarse(cert: &ParsedCert, clk: &CoarseClock) -> Result<Int, X509Error>
+  intent "粗時刻の誤差区間 [lower, upper] 全体が証明書の有効期間 [notBefore, notAfter] に収まるか検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if clk.lower_unix_secs < cert.not_before {
+    return Err(X509Error.CertNotYetValid);
+  }
+  if clk.upper_unix_secs > cert.not_after {
+    return Err(X509Error.CertExpired);
+  }
+  return Ok(0);
+}
+
+fn verify_sig_p256(issuer_pub: &Bytes, tbs: &Bytes, sig_der: &Bytes) -> Result<Int, X509Error>
+  intent "ECDSA P-256 署名を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let pubk = EcdsaP256PublicKey.from_bytes(&issuer_pub).map_err(|e| X509Error.InvalidPublicKey)?;
+  let sig = EcdsaP256Signature.from_der(&sig_der).map_err(|e| X509Error.InvalidSignature)?;
+  if !ecdsa_p256_verify(&pubk, &tbs, &sig) {
+    return Err(X509Error.InvalidSignature);
+  }
+  return Ok(0);
+}
+
+fn check_not_revoked(cert: &ParsedCert, issuer: &ParsedCert, crls: &List<ParsedCrl>) -> Result<Int, X509Error>
+  intent "発行者の検証済み CRL に証明書のシリアル番号が含まれていないことを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < crls.len() {
+    let crl = crls.get(i).map(|x| x.clone()).unwrap_or(ParsedCrl { tbs_raw: Bytes.new(), issuer_der: Bytes.new(), sig_der: Bytes.new(), revoked_serials: List.new() });
+    if bytes_eq(&crl.issuer_der, &issuer.subject_der) {
+      verify_sig_p256(&issuer.public_key, &crl.tbs_raw, &crl.sig_der).map_err(|e| X509Error.BadCrl)?;
+      let mut j = 0;
+      while j < crl.revoked_serials.len() {
+        let rev = crl.revoked_serials.get(j).map(|x| x.clone()).unwrap_or(Bytes.new());
+        if bytes_eq(&rev, &cert.serial) {
+          return Err(X509Error.CertRevoked);
+        }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(0);
+}
+
+fn find_anchor(anchors: &List<ParsedCert>, issuer_der: &Bytes) -> Option<ParsedCert>
+  intent "信頼アンカー一覧から subject_der が一致する CA を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < anchors.len() {
+    let a = anchors.get(i).map(|x| x.clone()).unwrap_or(ParsedCert { tbs_raw: Bytes.new(), serial: Bytes.new(), issuer_der: Bytes.new(), subject_der: Bytes.new(), not_before: 0, not_after: 0, public_key: Bytes.new(), sig_der: Bytes.new(), is_ca: false, san_names: List.new() });
+    if bytes_eq(&a.subject_der, &issuer_der) {
+      return Some(a);
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+// 証明書チェーン全体を検証し、成功すればリーフ証明書を返す。
+// 粗時刻が None の場合は ClockInitFailed で必ず拒否する（時刻検証を省く経路は設けない）。
+pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Bytes>, crl_ders: &List<Bytes>, expected_host: &String, clock_opt: &Option<CoarseClock>) -> Result<ParsedCert, X509Error>
+  intent "信頼アンカー・設定名・粗時刻誤差区間・CRL 失効に対して証明書チェーンを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if clock_opt.is_none() {
+    return Err(X509Error.ClockInitFailed);
+  }
+  let clk = clock_opt.clone().unwrap_or(CoarseClock { lower_unix_secs: 0, upper_unix_secs: 0 });
+  if clk.lower_unix_secs <= 0 || clk.upper_unix_secs < clk.lower_unix_secs {
+    return Err(X509Error.ClockInitFailed);
+  }
+  if chain_ders.len() == 0 {
+    return Err(X509Error.ChainEmpty);
+  }
+  if chain_ders.len() > 4 {
+    return Err(X509Error.ChainTooLong);
+  }
+  let mut chain = List.new();
+  let mut i = 0;
+  while i < chain_ders.len() {
+    let d = chain_ders.get(i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    chain.push(parse_cert(&d)?);
+    i = i + 1;
+  }
+  let mut anchors = List.new();
+  let mut a_i = 0;
+  while a_i < trust_anchor_ders.len() {
+    let d = trust_anchor_ders.get(a_i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    anchors.push(parse_cert(&d)?);
+    a_i = a_i + 1;
+  }
+  let mut crls = List.new();
+  let mut c_i = 0;
+  while c_i < crl_ders.len() {
+    let d = crl_ders.get(c_i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    crls.push(parse_crl(&d)?);
+    c_i = c_i + 1;
+  }
+
+  let leaf = chain.get(0).map(|x| x.clone()).unwrap_or(ParsedCert { tbs_raw: Bytes.new(), serial: Bytes.new(), issuer_der: Bytes.new(), subject_der: Bytes.new(), not_before: 0, not_after: 0, public_key: Bytes.new(), sig_der: Bytes.new(), is_ca: false, san_names: List.new() });
+  // リーフの SAN と設定名の一致を確認
+  let mut host_ok = false;
+  let mut s_i = 0;
+  while s_i < leaf.san_names.len() {
+    let san = leaf.san_names.get(s_i).map(|x| x.clone()).unwrap_or("");
+    if match_hostname(&san, &expected_host) {
+      host_ok = true;
+    }
+    s_i = s_i + 1;
+  }
+  if !host_ok {
+    return Err(X509Error.HostnameMismatch);
+  }
+
+  // チェーンを順に検証し、信頼アンカーへ接続する
+  let mut cur_idx = 0;
+  let mut trusted = false;
+  while cur_idx < chain.len() && !trusted {
+    let cert = chain.get(cur_idx).map(|x| x.clone()).unwrap_or(leaf.clone());
+    check_validity_coarse(&cert, &clk)?;
+    // まず信頼アンカーに発行者がいるか確認
+    match find_anchor(&anchors, &cert.issuer_der) {
+      Some(anchor) => {
+        if !anchor.is_ca {
+          return Err(X509Error.NotCa);
+        }
+        check_validity_coarse(&anchor, &clk)?;
+        verify_sig_p256(&anchor.public_key, &cert.tbs_raw, &cert.sig_der)?;
+        check_not_revoked(&cert, &anchor, &crls)?;
+        trusted = true;
+      }
+      None => {
+        if cur_idx + 1 >= chain.len() {
+          return Err(X509Error.UntrustedIssuer);
+        }
+        let issuer = chain.get(cur_idx + 1).map(|x| x.clone()).unwrap_or(leaf.clone());
+        if !issuer.is_ca {
+          return Err(X509Error.NotCa);
+        }
+        if !bytes_eq(&cert.issuer_der, &issuer.subject_der) {
+          return Err(X509Error.UntrustedIssuer);
+        }
+        verify_sig_p256(&issuer.public_key, &cert.tbs_raw, &cert.sig_der)?;
+        check_not_revoked(&cert, &issuer, &crls)?;
+      }
+    }
+    cur_idx = cur_idx + 1;
+  }
+  if !trusted {
+    return Err(X509Error.UntrustedIssuer);
+  }
+  return Ok(leaf);
+}

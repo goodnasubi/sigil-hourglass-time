@@ -67,6 +67,7 @@ expect_eq() { # $1=名前 $2=実際 $3=期待
 }
 expect_eq "第 1 段の試験（評価器）" "$(run_eval hourtest/coretest.sigil run)" 0
 expect_eq "第 2 段の試験（評価器）" "$(run_eval hourtest/nettest.sigil run)" 0
+expect_eq "第 3 段の試験（評価器）" "$(run_eval hourtest/ntstest.sigil run)" 0
 
 NATIVE=${CHECK_NATIVE:-auto}
 if [[ "$NATIVE" == "auto" ]]; then
@@ -82,15 +83,25 @@ if [[ "$NATIVE" == "1" ]]; then
   EXE3="$TMP/native_tablecap"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/nettest.sigil table_cap -o "$EXE3" > "$TMP/build3.log" 2>&1) || { cat "$TMP/build3.log" >&2; fail "ネイティブ出力のビルド（状態表）"; }
   expect_eq "状態表 10,000 件の境界（ネイティブ）" "$(timeout 600 "$EXE3" 2>&1)" 0
+  EXE4="$TMP/native_ntstest"
+  (cd "$SIGIL_ROOT" && "$SIGIL" build --root . hourtest/ntstest.sigil run -o "$EXE4" > "$TMP/build4.log" 2>&1) || { cat "$TMP/build4.log" >&2; fail "ネイティブ出力のビルド（第 3 段）"; }
+  expect_eq "第 3 段の試験（ネイティブ）" "$(timeout 600 "$EXE4" 2>&1)" 0
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
 
-# 5b. 相互運用試験
+# 5b. 相互運用試験（第 2 段）
 if [[ "${CHECK_INTEROP:-1}" == "1" ]]; then
   python3 -c "import ntplib" 2> /dev/null || fail "ntplib がない（pip install ntplib==0.4.0。相互運用試験を省くなら CHECK_INTEROP=0）"
   python3 tests/interop.py "$SIGIL" > "$TMP/interop.log" 2>&1 || { cat "$TMP/interop.log" >&2; fail "相互運用試験（tests/interop.py）"; }
   tail -n 1 "$TMP/interop.log" | sed 's/^/ok: /'
+fi
+
+# 5c. 相互運用・否定試験（第 3 段: NTS-KE + NTS）
+if [[ "${CHECK_NTS_INTEROP:-1}" == "1" ]]; then
+  python3 -c "import cryptography, OpenSSL" 2> /dev/null || fail "cryptography / pyOpenSSL がない（pip install cryptography pyOpenSSL。省くなら CHECK_NTS_INTEROP=0）"
+  python3 tests/nts_interop.py "$SIGIL" > "$TMP/nts_interop.log" 2>&1 || { cat "$TMP/nts_interop.log" >&2; fail "第 3 段相互運用試験（tests/nts_interop.py）"; }
+  tail -n 1 "$TMP/nts_interop.log" | sed 's/^/ok: /'
 fi
 
 # 6. 変異試験

@@ -1,0 +1,120 @@
+// NTS 認証済み NTPv4 サーバー処理（ADR 0074 決定 1・2・3）。
+// 認証済み要求だけを受け付け、平文要求は拒否する。
+// cookie 復号失敗時は Unique ID をエコーした NTSN KoD を返す。応答長は常に要求長以下に抑える。
+
+module hourglass.ntsserver
+  targets server
+  trust none
+
+use hourglass.ntpserver.Inflight;
+use hourglass.ntpserver.ServerConfig;
+use hourglass.ntpserver.admit;
+use hourglass.ntpserver.release;
+use hourglass.ntptime.unix_ns_to_ntp;
+use hourglass.nts.build_nts_response;
+use hourglass.nts.build_ntsn_kod;
+use hourglass.nts.parse_nts_request;
+use hourglass.nts.verify_nts_request_auth;
+use hourglass.ntske.CookieKeyRing;
+use hourglass.ntske.make_cookie;
+use hourglass.ntske.open_cookie;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.ratelimit.RateLimiter;
+use hourglass.ratelimit.rate_allow;
+
+fn zero4() -> Bytes
+  intent "4 バイトの 0"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(4);
+  b.push(0);
+  b.push(0);
+  b.push(0);
+  b.push(0);
+  return b;
+}
+
+// 認証済み NTS 要求 1 件を処理し、応答バイト列（または破棄 None）を返す（注入時刻・注入ノンス使用）。
+pub fn answer_nts(cfg: &ServerConfig, ring: &CookieKeyRing, data: &Bytes, rx_utc_ns: Int, tx_utc_ns: Int, resp_nonce16: &Bytes, cookie_nonces: &List<Bytes>) -> Option<Bytes>
+  intent "NTS 認証済み要求 1 件を検証して認証済み応答（または NTSN KoD）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let req = parse_nts_request(&data).ok()?;
+  let opened = open_cookie(&ring, &req.cookie);
+  if opened.is_err() {
+    // cookie が復号できない（鍵更新後・破損）: NTSN KoD（要求長以下）を返す
+    let kod = build_ntsn_kod(&req.packet.xmit_ts, &req.unique_id).ok()?;
+    if kod.byte_len() > req.request_len {
+      return None;
+    }
+    return Some(kod);
+  }
+  let (c2s, s2c) = opened.unwrap_or((Secret.from_bytes(Bytes.new()), Secret.from_bytes(Bytes.new())));
+  if verify_nts_request_auth(&data, &req, &c2s).is_err() {
+    return None;
+  }
+
+  let recv_ts = unix_ns_to_ntp(rx_utc_ns).ok()?;
+  let xmit_ts = unix_ns_to_ntp(tx_utc_ns).ok()?;
+  let mut li = 3;
+  let mut stratum = 0;
+  let mut ref_id = zero4();
+  let mut ref_ts = new_ntp_time(0, 0);
+  let mut root_delay = 0;
+  let mut root_disp = 0;
+  if cfg.synced {
+    li = cfg.leap;
+    stratum = cfg.stratum;
+    ref_id = cfg.ref_id.clone();
+    ref_ts = unix_ns_to_ntp(cfg.ref_utc_ns).unwrap_or(new_ntp_time(0, 0));
+    root_delay = cfg.root_delay;
+    root_disp = cfg.root_dispersion;
+  }
+  let base_resp = new_packet(li, 4, stratum, req.packet.poll, cfg.precision, root_delay, root_disp, ref_id, ref_ts, req.packet.xmit_ts.clone(), recv_ts, xmit_ts);
+
+  // 新しい cookie を (1 + placeholder_count) 個、最大 8 個発行
+  let mut want = 1 + req.placeholder_count;
+  if want > 8 {
+    want = 8;
+  }
+  if want > cookie_nonces.len() {
+    want = cookie_nonces.len();
+  }
+  let mut new_cookies = List.new();
+  let mut i = 0;
+  while i < want {
+    let cn = cookie_nonces.get(i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    match make_cookie(&ring, &c2s, &s2c, &cn) {
+      Ok(ck) => {
+        new_cookies.push(ck);
+      }
+      Err(e) => {}
+    }
+    i = i + 1;
+  }
+  return build_nts_response(&base_resp, &req.unique_id, &new_cookies, &s2c, &resp_nonce16, req.request_len).ok();
+}
+
+// 同時処理数（256）と接続元 RRL（20/秒・状態表 10,000 件）を統合した入口。
+pub fn handle_nts_datagram(cfg: &ServerConfig, ring: &CookieKeyRing, rate: &mut RateLimiter, inflight: &mut Inflight, data: &Bytes, src_host: &String, now_mono_ns: Int, rx_utc_ns: Int, tx_utc_ns: Int, resp_nonce16: &Bytes, cookie_nonces: &List<Bytes>) -> Option<Bytes>
+  intent "同時処理数と RRL を検査してから NTS 要求 1 件を処理する"
+  requires none
+  ensures none
+  effects none
+{
+  if !admit(&mut inflight) {
+    return None;
+  }
+  if !rate_allow(&mut rate, &src_host, now_mono_ns) {
+    release(&mut inflight);
+    return None;
+  }
+  let out = answer_nts(&cfg, &ring, &data, rx_utc_ns, tx_utc_ns, &resp_nonce16, &cookie_nonces);
+  release(&mut inflight);
+  return out;
+}

@@ -1,0 +1,720 @@
+// 第 3 段（認証済みの取得と配布: ADR 0074 決定 2・3・6）の純粋試験。
+// `run` は 0 か、最初に落ちた番号（グループ × 100 + 項目）を返す。
+// グループ:
+//   1: AEAD_AES_SIV_CMAC_256（RFC 5297 ベクタ + 改ざん検出）
+//   2: X.509 v3 チェーン・SAN・粗時刻誤差区間・CRL 失効・時計初期化失敗
+//   3: TLS 1.3 ハンドシェイク・ALPN ntske/1・TLS Exporter（RFC 8915 §5.1）
+//   4: NTS-KE レコード・信頼範囲検証・cookie 鍵ローテーション
+//   5: NTS 認証済み NTPv4（正常・認証子不正・再送・平文降格・応答長 ≤ 要求長・未同期・NTSN）
+//   6: クライアント挙動（cookie 補充優先 < 4・尽きる/認証子不正/NTSN で NTS-KE・再接続バックオフ 60s..3600s）
+
+module hourtest.ntstest
+  targets server
+  trust none
+
+use hourglass.aessiv.aes_siv_cmac_256_open;
+use hourglass.aessiv.aes_siv_cmac_256_seal;
+use hourglass.aessiv.siv_error_code;
+use hourglass.ntpserver.default_server_config;
+use hourglass.nts.build_ntsn_kod;
+use hourglass.nts.verify_nts_response;
+use hourglass.ntsclient.can_run_ntske;
+use hourglass.ntsclient.cookie_low_watermark;
+use hourglass.ntsclient.cookie_max;
+use hourglass.ntsclient.nts_client_error_code;
+use hourglass.ntsclient.nts_client_new;
+use hourglass.ntsclient.nts_reason_auth_failed;
+use hourglass.ntsclient.nts_reason_ntsn;
+use hourglass.ntsclient.nts_reason_plaintext_downgrade;
+use hourglass.ntsclient.nts_reason_replay_or_unmatched;
+use hourglass.ntsclient.nts_reply_code;
+use hourglass.ntsclient.nts_reply_kind;
+use hourglass.ntsclient.ntske_backoff_init_s;
+use hourglass.ntsclient.ntske_backoff_max_s;
+use hourglass.ntsclient.on_nts_response;
+use hourglass.ntsclient.on_ntske_failed;
+use hourglass.ntsclient.on_ntske_succeeded;
+use hourglass.ntsclient.placeholder_count_for;
+use hourglass.ntsclient.prepare_nts_request;
+use hourglass.ntske.build_ntske_request;
+use hourglass.ntske.encode_record;
+use hourglass.ntske.handle_ntske_request;
+use hourglass.ntske.make_cookie;
+use hourglass.ntske.new_cookie_key_ring;
+use hourglass.ntske.ntske_error_code;
+use hourglass.ntske.open_cookie;
+use hourglass.ntske.parse_ntske_response;
+use hourglass.ntske.rotate_cookie_key;
+use hourglass.ntsserver.answer_nts;
+use hourglass.packet.encode_packet;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.tls13.TlsClientDone;
+use hourglass.tls13.TlsServerPending;
+use hourglass.tls13.client_build_hello;
+use hourglass.tls13.client_process_server_flight;
+use hourglass.tls13.ntske_export_keys;
+use hourglass.tls13.open_record;
+use hourglass.tls13.read_one_record;
+use hourglass.tls13.seal_record;
+use hourglass.tls13.server_finish_handshake;
+use hourglass.tls13.server_process_client_hello;
+use hourglass.tls_x509.CoarseClock;
+use hourglass.tls_x509.new_coarse_clock;
+use hourglass.tls_x509.verify_cert_chain;
+use hourglass.tls_x509.x509_error_code;
+use hourtest.support.hex;
+
+fn hx(s: String) -> Bytes
+  intent "hex 文字列を Bytes にする"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&s).unwrap_or(Bytes.new());
+}
+
+fn beq(a: &Bytes, b: &Bytes) -> Bool
+  intent "Bytes 一致判定"
+  requires none
+  ensures none
+  effects none
+{
+  if a.byte_len() != b.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.byte_len() {
+    if a.get(i).unwrap_or(0) != b.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn flip_byte(b: &Bytes, idx: Int) -> Bytes
+  intent "idx 番目のバイトの LSB を反転したコピーを作る"
+  requires 0 <= idx && idx < b.byte_len()
+  ensures result.byte_len() == b.byte_len()
+  effects none
+{
+  let mut out = Bytes.with_capacity(b.byte_len());
+  let mut i = 0;
+  while i < b.byte_len() {
+    let mut v = b.get(i).unwrap_or(0);
+    if i == idx {
+      v = v ^ 1;
+    }
+    out.push(v);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ca_der() -> Bytes
+  intent "テスト用 CA 証明書 DER（2025-01-01..2030-01-01）"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("308201393081e1a003020102020203e9300a06082a8648ce3d040302301c311a301806035504030c11486f7572676c6173732054657374204341301e170d3235303130313030303030305a170d3330303130313030303030305a301c311a301806035504030c11486f7572676c61737320546573742043413059301306072a8648ce3d020106082a8648ce3d0301070342000443ec3091b254ba400772bb6ccfb723ca8484e595600aa1ce694d6b6a0e5c07a073fd34d82469680101d5a37d5a4900ce8fcf0754e2a28fbffa9f4e2e1f3a74aca3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020347003044022079596b69c8947c91a664b2500b6da488cb7f5b16d1a8bcbb20f7232438f545ae02203be70005a7aafcf57e6fd079f016553c2d2fcf2d7e61bff81435009d49caef2c");
+}
+
+fn srv_der() -> Bytes
+  intent "テスト用サーバー証明書 DER（SAN=ntske.test, serial=2002）"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("308201473081eea003020102020207d2300a06082a8648ce3d040302301c311a301806035504030c11486f7572676c6173732054657374204341301e170d3235303130313030303030305a170d3330303130313030303030305a30153113301106035504030c0a6e74736b652e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000470c0ecf4c99697e60554e5f84b65f09c6cc2b61bd17def0c1d5c2d15564912a622ea62720832ffea4ea41806a2b1d7f68e122b916bb84660672e0b86a93696c1a3273025300c0603551d130101ff0402300030150603551d11040e300c820a6e74736b652e74657374300a06082a8648ce3d0403020348003045022100cab898a7740fb4c80aeada7509893fcd3ebf0c754648be73a3617c4cc33f687f022023905c80ac05872f794012a72d3dbdd7e15d552bd3ae077f30680d9f0111cc45");
+}
+
+fn srv_key() -> Bytes
+  intent "テスト用サーバー ECDSA P-256 秘密鍵（32 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11");
+}
+
+fn crl_der() -> Bytes
+  intent "テスト用 CRL DER（serial=2002 を失効）"
+  requires none
+  ensures none
+  effects none
+{
+  return hx("3081b93062020101300a06082a8648ce3d040302301c311a301806035504030c11486f7572676c6173732054657374204341170d3235303130313030303030305a170d3330303130313030303030305a30153013020207d2170d3236303130313030303030305a300a06082a8648ce3d04030203470030440220668ab179214e9852c0b677917b5db8c770de918dbbba3ceccb052cbf5098d3c0022030ce6b660a7044662a5b4ea1bc789c046c60c73396af192dd1ae618225e24a19");
+}
+
+// グループ 1: AEAD_AES_SIV_CMAC_256（RFC 5297 ベクタ + 改ざん検出）
+fn group1() -> Int
+  intent "AEAD_AES_SIV_CMAC_256 の RFC 5297 ベクタと改ざん検出を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 101: RFC 5297 Appendix A.1
+  let k1 = Secret.from_bytes(hx("fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));
+  let mut ads1 = List.new();
+  ads1.push(hx("101112131415161718191a1b1c1d1e1f2021222324252627"));
+  let pt1 = hx("112233445566778899aabbccddee");
+  let want1 = hx("85632d07c6e8f37f950acd320a2ecc9340c02b9690c4dc04daef7f6afe5c");
+  let ct1 = aes_siv_cmac_256_seal(&k1, &ads1, &pt1).unwrap_or(Bytes.new());
+  if !beq(&ct1, &want1) {
+    return 101;
+  }
+  let dec1 = aes_siv_cmac_256_open(&k1, &ads1, &ct1).unwrap_or(Bytes.new());
+  if !beq(&dec1, &pt1) {
+    return 102;
+  }
+  // 103: マルチ AD + Nonce ベクタ（cryptography AESSIV と一致）
+  let k2 = Secret.from_bytes(hx("7f7e7d7c7b7a79787776757473727170404142434445464748494a4b4c4d4e4f"));
+  let mut ads2 = List.new();
+  ads2.push(hx("00112233445566778899aabbccddeeffdeaddada00112233445566778899aabbccddeeff"));
+  ads2.push(hx("102030405060708090a0"));
+  ads2.push(hx("09f911029d74e35bd84156c5635688c0"));
+  let pt2 = hx("7468697320697320736f6d6520706c61696e7465787420746f20656e6372797074207573696e67205349562d414553");
+  let want2 = hx("2cfe97f5890fab1ec4f215707e8a9ed0d375e0a5f13eda42ff61b2e5503ff3cf0461632210eeca5defb4b08331e4617f2eafb1c50f3ce928f01a0f83a53077");
+  let ct2 = aes_siv_cmac_256_seal(&k2, &ads2, &pt2).unwrap_or(Bytes.new());
+  if !beq(&ct2, &want2) {
+    return 103;
+  }
+  let dec2 = aes_siv_cmac_256_open(&k2, &ads2, &ct2).unwrap_or(Bytes.new());
+  if !beq(&dec2, &pt2) {
+    return 104;
+  }
+  // 105: 空平文 + AD + Nonce（NTS クライアント要求形式）
+  let mut ads3 = List.new();
+  ads3.push(hx("00112233445566778899aabbccddeeffdeaddada00112233445566778899aabbccddeeff"));
+  ads3.push(hx("09f911029d74e35bd84156c5635688c0"));
+  let ct3 = aes_siv_cmac_256_seal(&k2, &ads3, &Bytes.new()).unwrap_or(Bytes.new());
+  if !beq(&ct3, &hx("7f7d9f183e15d22ac22592674ec68218")) {
+    return 105;
+  }
+  // 106: タグ改ざんを拒否（AuthFailed = 4）
+  let bad_tag = flip_byte(&ct1, 0);
+  match aes_siv_cmac_256_open(&k1, &ads1, &bad_tag) {
+    Ok(u) => {
+      return 106;
+    }
+    Err(e) => {
+      if siv_error_code(&e) != 4 {
+        return 106;
+      }
+    }
+  }
+  // 107: 暗号文改ざんを拒否
+  let bad_ct = flip_byte(&ct1, ct1.byte_len() - 1);
+  if aes_siv_cmac_256_open(&k1, &ads1, &bad_ct).is_ok() {
+    return 107;
+  }
+  // 108: 不正鍵長を拒否
+  let short_k = Secret.from_bytes(hx("00112233"));
+  if aes_siv_cmac_256_seal(&short_k, &ads1, &pt1).is_ok() {
+    return 108;
+  }
+  return 0;
+}
+
+// グループ 2: X.509 v3 チェーン・SAN・粗時刻誤差区間・CRL 失効・時計初期化失敗
+fn group2() -> Int
+  intent "X.509 検証の正常系と否定試験（失効・名前不一致・時計初期化失敗・誤差区間跨ぎ）を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut chain = List.new();
+  chain.push(srv_der());
+  let mut anchors = List.new();
+  anchors.push(ca_der());
+  let empty_crls = List.new();
+  let mut rev_crls = List.new();
+  rev_crls.push(crl_der());
+
+  // 201: 正常（2026-06-01 ± 3600s は [2025-01-01, 2030-01-01] の内側）
+  let clk_ok = new_coarse_clock(1780272000, 3600);
+  if verify_cert_chain(&chain, &anchors, &empty_crls, &"ntske.test", &clk_ok).is_err() {
+    return 201;
+  }
+  // 202: 失効（CRL に載った証明書 -> CertRevoked = 13）
+  match verify_cert_chain(&chain, &anchors, &rev_crls, &"ntske.test", &clk_ok) {
+    Ok(u) => {
+      return 202;
+    }
+    Err(e) => {
+      if x509_error_code(&e) != 13 {
+        return 202;
+      }
+    }
+  }
+  // 203: 名前不一致（HostnameMismatch = 12）
+  match verify_cert_chain(&chain, &anchors, &empty_crls, &"wrong.test", &clk_ok) {
+    Ok(u) => {
+      return 203;
+    }
+    Err(e) => {
+      if x509_error_code(&e) != 12 {
+        return 203;
+      }
+    }
+  }
+  // 204: 時計初期化失敗（None -> ClockInitFailed = 7）
+  match verify_cert_chain(&chain, &anchors, &empty_crls, &"ntske.test", &None) {
+    Ok(u) => {
+      return 204;
+    }
+    Err(e) => {
+      if x509_error_code(&e) != 7 {
+        return 204;
+      }
+    }
+  }
+  // 205: 粗時刻の誤差区間が notBefore (1735689600) をまたぐ -> CertNotYetValid = 8
+  let clk_straddle_lo = new_coarse_clock(1735689610, 60);
+  match verify_cert_chain(&chain, &anchors, &empty_crls, &"ntske.test", &clk_straddle_lo) {
+    Ok(u) => {
+      return 205;
+    }
+    Err(e) => {
+      if x509_error_code(&e) != 8 {
+        return 205;
+      }
+    }
+  }
+  // 206: 粗時刻の誤差区間が notAfter (1893456000) をまたぐ -> CertExpired = 9
+  let clk_straddle_hi = new_coarse_clock(1893455990, 60);
+  match verify_cert_chain(&chain, &anchors, &empty_crls, &"ntske.test", &clk_straddle_hi) {
+    Ok(u) => {
+      return 206;
+    }
+    Err(e) => {
+      if x509_error_code(&e) != 9 {
+        return 206;
+      }
+    }
+  }
+  // 207: 信頼アンカーなし -> UntrustedIssuer = 10
+  if verify_cert_chain(&chain, &List.new(), &empty_crls, &"ntske.test", &clk_ok).is_ok() {
+    return 207;
+  }
+  // 208: 証明書署名改ざん -> InvalidSignature = 5
+  let bad_cert = flip_byte(&srv_der(), srv_der().byte_len() - 1);
+  let mut bad_chain = List.new();
+  bad_chain.push(bad_cert);
+  if verify_cert_chain(&bad_chain, &anchors, &empty_crls, &"ntske.test", &clk_ok).is_ok() {
+    return 208;
+  }
+  return 0;
+}
+
+fn group3_finish(ch_msg: &Bytes, c_eph: &Bytes, pend: &TlsServerPending, cdone: &TlsClientDone, anchors: &List<Bytes>, clk_ok: &Option<CoarseClock>) -> Int
+  intent "TLS 1.3 ハンドシェイク後半（サーバー検証・Exporter・AppData・否定試験）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  match server_finish_handshake(&pend, &cdone.client_finished_record) {
+    Err(e) => {
+      return 303;
+    }
+    Ok(sdone) => {
+      // 304: Exporter 鍵（C2S / S2C）がクライアントとサーバーで完全一致
+      let (c_c2s, c_s2c) = ntske_export_keys(cdone.suite, &cdone.exporter_master_secret);
+      let (s_c2s, s_s2c) = ntske_export_keys(sdone.suite, &sdone.exporter_master_secret);
+      if !beq(&c_c2s.expose(), &s_c2s.expose()) || !beq(&c_s2c.expose(), &s_s2c.expose()) {
+        return 304;
+      }
+      if beq(&c_c2s.expose(), &c_s2c.expose()) {
+        return 305;
+      }
+      // 306: Application Data の往復暗号化・復号
+      let req = build_ntske_request();
+      let (u1, rec) = seal_record(&cdone.c_ap, 23, &req).unwrap_or((cdone.c_ap.clone(), Bytes.new()));
+      let (rt, rb, np) = read_one_record(&rec, 0).unwrap_or((0, Bytes.new(), 0));
+      let (u2, itype, pt) = open_record(&sdone.c_ap, &rb).unwrap_or((sdone.c_ap.clone(), 0, Bytes.new()));
+      if rt != 23 || itype != 23 || !beq(&pt, &req) {
+        return 306;
+      }
+      // 307: ハンドシェイク中の失効証明書を拒否
+      let mut crls = List.new();
+      crls.push(crl_der());
+      if client_process_server_flight(&ch_msg, &c_eph, &pend.server_flight_bytes, &"ntske.test", &anchors, &crls, &clk_ok).is_ok() {
+        return 307;
+      }
+      // 308: ハンドシェイク中の名前不一致を拒否
+      if client_process_server_flight(&ch_msg, &c_eph, &pend.server_flight_bytes, &"evil.test", &anchors, &List.new(), &clk_ok).is_ok() {
+        return 308;
+      }
+      // 309: ハンドシェイク中の時計初期化失敗を拒否
+      if client_process_server_flight(&ch_msg, &c_eph, &pend.server_flight_bytes, &"ntske.test", &anchors, &List.new(), &None).is_ok() {
+        return 309;
+      }
+      return 0;
+    }
+  }
+}
+
+// グループ 3: TLS 1.3 ハンドシェイク・ALPN ntske/1・TLS Exporter
+fn group3() -> Int
+  intent "TLS 1.3 クライアント・サーバーハンドシェイクと TLS Exporter 鍵一致、および否定試験を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let c_rand = hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+  let c_eph = hx("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30");
+  let s_rand = hx("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0");
+  let s_eph = hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40");
+
+  let (ch_rec, ch_msg) = client_build_hello(&"ntske.test", &c_rand, &c_eph).unwrap_or((Bytes.new(), Bytes.new()));
+  let mut chain = List.new();
+  chain.push(srv_der());
+  let mut anchors = List.new();
+  anchors.push(ca_der());
+  let clk_ok = new_coarse_clock(1780272000, 60);
+
+  return match server_process_client_hello(&ch_rec, &s_rand, &s_eph, &chain, &srv_key()) {
+    Err(e) => 301,
+    Ok(pend) => match client_process_server_flight(&ch_msg, &c_eph, &pend.server_flight_bytes, &"ntske.test", &anchors, &List.new(), &clk_ok) {
+      Err(e) => 302,
+      Ok(cdone) => group3_finish(&ch_msg, &c_eph, &pend, &cdone, &anchors, &clk_ok),
+    },
+  };
+}
+
+fn make_nonces8(seed: Int) -> List<Bytes>
+  intent "決定的な 16 バイト nonce を 8 個作る"
+  requires none
+  ensures result.len() == 8
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < 8 {
+    let mut b = Bytes.with_capacity(16);
+    let mut j = 0;
+    while j < 16 {
+      b.push(seed + i * 17 + j * 13 & 255);
+      j = j + 1;
+    }
+    out.push(b);
+    i = i + 1;
+  }
+  return out;
+}
+
+// グループ 4: NTS-KE レコード・信頼範囲検証・cookie 鍵ローテーション
+fn group4() -> Int
+  intent "NTS-KE レコード往復・未知 critical 拒否・信頼範囲外 NTP サーバー拒否・cookie 鍵ローテーションを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let k_master1 = hx("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f");
+  let k_master2 = hx("303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f");
+  let k_master3 = hx("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f");
+  let c2s = Secret.from_bytes(hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"));
+  let s2c = Secret.from_bytes(hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"));
+
+  match new_cookie_key_ring(1, k_master1) {
+    None => {
+      return 401;
+    }
+    Some(ring1) => {
+      // 402: NTS-KE 要求 -> 応答 -> 復号（8 cookies、ポート 5123）
+      let req = build_ntske_request();
+      let nonces = make_nonces8(1);
+      let resp = handle_ntske_request(&req, &ring1, &c2s, &s2c, &nonces, &Some("ntp.trusted.test"), &Some(5123));
+      let mut allowed = List.new();
+      allowed.push("ntp.trusted.test");
+      match parse_ntske_response(&resp, &"ntske.test", 123, &allowed) {
+        Err(e) => {
+          return 402;
+        }
+        Ok(res) => {
+          if res.cookies.len() != 8 || res.ntp_host != "ntp.trusted.test" || res.ntp_port != 5123 {
+            return 403;
+          }
+          // 404: 信頼範囲外の NTP サーバー指示を拒否（UntrustedNtpServer = 9）
+          let resp_evil = handle_ntske_request(&req, &ring1, &c2s, &s2c, &nonces, &Some("evil.untrusted.test"), &Some(5123));
+          match parse_ntske_response(&resp_evil, &"ntske.test", 123, &allowed) {
+            Ok(u) => {
+              return 404;
+            }
+            Err(e) => {
+              if ntske_error_code(&e) != 9 {
+                return 404;
+              }
+            }
+          }
+          // 405: 未知の critical レコードを拒否（UnknownCritical = 3）
+          let mut bad_ke = Bytes.new();
+          let u_a = encode_record(&mut bad_ke, true, 1, &hx("0000"));
+          let u_b = encode_record(&mut bad_ke, true, 4, &hx("000f"));
+          let u_c = encode_record(&mut bad_ke, true, 999, &hx("0102"));
+          let u_d = encode_record(&mut bad_ke, true, 0, &Bytes.new());
+          match parse_ntske_response(&bad_ke, &"ntske.test", 123, &allowed) {
+            Ok(u) => {
+              return 405;
+            }
+            Err(e) => {
+              if ntske_error_code(&e) != 3 {
+                return 405;
+              }
+            }
+          }
+          // 406: cookie 鍵ローテーション（世代 1 で発行 -> 世代 2 へ回転後も復号可 -> 世代 3 へ回転後は拒否）
+          let cookie1 = make_cookie(&ring1, &c2s, &s2c, &hx("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).unwrap_or(Bytes.new());
+          if cookie1.byte_len() != 104 {
+            return 406;
+          }
+          match rotate_cookie_key(&ring1, 2, k_master2) {
+            None => {
+              return 407;
+            }
+            Some(ring2) => {
+              match open_cookie(&ring2, &cookie1) {
+                Err(e) => {
+                  return 408;
+                }
+                Ok(pair) => {
+                  let (dc2s, ds2c) = pair;
+                  if !beq(&dc2s.expose(), &c2s.expose()) || !beq(&ds2c.expose(), &s2c.expose()) {
+                    return 409;
+                  }
+                }
+              }
+              match rotate_cookie_key(&ring2, 3, k_master3) {
+                None => {
+                  return 410;
+                }
+                Some(ring3) => {
+                  if open_cookie(&ring3, &cookie1).is_ok() {
+                    return 411;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return 0;
+    }
+  }
+}
+
+// グループ 5: NTS 認証済み NTPv4（正常・認証子不正・再送・平文降格・応答長 ≤ 要求長・未同期・NTSN）
+fn group5() -> Int
+  intent "NTS 認証済み NTPv4 の正常往復と各種否定試験（認証子不正・再送・平文降格・未同期・NTSN）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let k_master = hx("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30");
+  let c2s = Secret.from_bytes(hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"));
+  let s2c = Secret.from_bytes(hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"));
+  let nonces = make_nonces8(7);
+  let resp_nonce = hx("99887766554433221100ffeeddccbbaa");
+  let uid1 = hx("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+  let req_nonce = hx("1234567890abcdef1234567890abcdef");
+  let t1_utc = 1780272000 * 1000000000;
+  let rx_utc = t1_utc + 5000000;
+  let tx_utc = rx_utc + 1000000;
+  let t4_utc = t1_utc + 12000000;
+  let pivot = 1780272000;
+
+  match new_cookie_key_ring(1, k_master) {
+    None => {
+      return 501;
+    }
+    Some(ring) => {
+      let ke_resp = handle_ntske_request(&build_ntske_request(), &ring, &c2s, &s2c, &nonces, &None, &Some(5123));
+      match parse_ntske_response(&ke_resp, &"ntske.test", 5123, &List.new()) {
+        Err(e) => {
+          return 502;
+        }
+        Ok(ke) => {
+          let cli0 = on_ntske_succeeded(&nts_client_new("ntske.test", 5123), &c2s, &s2c, &ke);
+          match prepare_nts_request(&cli0, 1000000000, t1_utc, 123, &uid1, &req_nonce) {
+            Err(e) => {
+              return 503;
+            }
+            Ok(pair) => {
+              let (cli1, req_wire) = pair;
+              let cfg = default_server_config(t1_utc);
+              // 504: 正常応答と応答長 ≤ 要求長
+              match answer_nts(&cfg, &ring, &req_wire, rx_utc, tx_utc, &resp_nonce, &nonces) {
+                None => {
+                  return 504;
+                }
+                Some(resp_wire) => {
+                  if resp_wire.byte_len() > req_wire.byte_len() {
+                    return 505;
+                  }
+                  // 506: クライアント側で認証済み応答を受理
+                  let (cli2, rep_ok) = on_nts_response(&cli1, &resp_wire, 1012000000, t4_utc, pivot, 500000000);
+                  if nts_reply_kind(&rep_ok) != 1 {
+                    return 506;
+                  }
+                  // 507: 再送（同じ応答を 2 度目に渡すと ReplayOrUnmatched で棄却）
+                  let (cli3, rep_replay) = on_nts_response(&cli2, &resp_wire, 1013000000, t4_utc, pivot, 500000000);
+                  if nts_reply_kind(&rep_replay) != 3 || nts_reply_code(&rep_replay) != nts_reason_replay_or_unmatched() {
+                    return 507;
+                  }
+                  // 508: 認証子不正（末尾バイト改ざん -> NeedNtsKe + AuthFailed）
+                  let bad_resp = flip_byte(&resp_wire, resp_wire.byte_len() - 1);
+                  let (cli_bad, rep_bad) = on_nts_response(&cli1, &bad_resp, 1012000000, t4_utc, pivot, 500000000);
+                  if nts_reply_kind(&rep_bad) != 2 || nts_reply_code(&rep_bad) != nts_reason_auth_failed() || !cli_bad.need_ntske {
+                    return 508;
+                  }
+                  // 509: 平文降格（48 バイトの平文 NTPv4 応答 -> PlaintextDowngrade で棄却）
+                  let plain_pkt = new_packet(0, 4, 2, 6, 0 - 20, 0, 0, "LOCL".as_bytes(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0));
+                  let plain_wire = encode_packet(&plain_pkt).unwrap_or(Bytes.new());
+                  let (cli_plain, rep_plain) = on_nts_response(&cli1, &plain_wire, 1012000000, t4_utc, pivot, 500000000);
+                  if nts_reply_kind(&rep_plain) != 3 || nts_reply_code(&rep_plain) != nts_reason_plaintext_downgrade() {
+                    return 509;
+                  }
+                  // 510: サーバーは平文 NTPv4 要求に応答しない
+                  let plain_req = encode_packet(&new_packet(0, 3, 0, 6, 0, 0, 0, hx("00000000"), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0))).unwrap_or(Bytes.new());
+                  if answer_nts(&cfg, &ring, &plain_req, rx_utc, tx_utc, &resp_nonce, &nonces).is_some() {
+                    return 510;
+                  }
+                  // 511: 未同期サーバーは認証済みの LI=3, stratum=0 を返す
+                  let mut unsync_cfg = default_server_config(t1_utc);
+                  unsync_cfg.synced = false;
+                  match answer_nts(&unsync_cfg, &ring, &req_wire, rx_utc, tx_utc, &resp_nonce, &nonces) {
+                    None => {
+                      return 511;
+                    }
+                    Some(u_wire) => {
+                      match verify_nts_response(&u_wire, &s2c) {
+                        Err(e) => {
+                          return 512;
+                        }
+                        Ok(vr) => {
+                          if vr.packet.li != 3 || vr.packet.stratum != 0 {
+                            return 513;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  // 514: 不正 cookie の要求に対してサーバーは NTSN KoD を返し、クライアントは NeedNtsKe になる
+                  let other_ring = new_cookie_key_ring(99, hx("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+                  match other_ring {
+                    None => {
+                      return 514;
+                    }
+                    Some(r_other) => {
+                      match answer_nts(&cfg, &r_other, &req_wire, rx_utc, tx_utc, &resp_nonce, &nonces) {
+                        None => {
+                          return 515;
+                        }
+                        Some(ntsn_wire) => {
+                          let (cli_ntsn, rep_ntsn) = on_nts_response(&cli1, &ntsn_wire, 1012000000, t4_utc, pivot, 500000000);
+                          if nts_reply_kind(&rep_ntsn) != 2 || nts_reply_code(&rep_ntsn) != nts_reason_ntsn() || !cli_ntsn.need_ntske {
+                            return 516;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return 0;
+    }
+  }
+}
+
+// グループ 6: クライアント挙動（cookie 補充優先 < 4・尽きる/認証子不正/NTSN・再接続バックオフ 60s..3600s）
+fn group6() -> Int
+  intent "決定 2 のクライアント挙動（cookie 補充・尽きる場合の NTS-KE 再実行・バックオフ 1 分〜1 時間）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 601: 定数確認
+  if cookie_max() != 8 || cookie_low_watermark() != 4 || ntske_backoff_init_s() != 60 || ntske_backoff_max_s() != 3600 {
+    return 601;
+  }
+  // 602: cookie 残りが 4 個未満で補充を優先（placeholder > 0）、4 個以上では 0
+  if placeholder_count_for(0) != 7 || placeholder_count_for(3) != 4 || placeholder_count_for(4) != 0 || placeholder_count_for(7) != 0 {
+    return 602;
+  }
+  // 603: cookie が尽きたら prepare_nts_request は CookiesExhausted (1) を返す
+  let c0 = nts_client_new("ntske.test", 5123);
+  let uid = hx("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  let n16 = hx("11111111111111111111111111111111");
+  match prepare_nts_request(&c0, 1000, 1780272000000000000, 1, &uid, &n16) {
+    Ok(p) => {
+      return 603;
+    }
+    Err(e) => {
+      if nts_client_error_code(&e) != 1 {
+        return 603;
+      }
+    }
+  }
+  // 604: NTS-KE 再接続バックオフ（初期 60s -> 120s -> 240s -> 480s -> 960s -> 1920s -> 3600s 上限）
+  if !can_run_ntske(&c0, 0) {
+    return 604;
+  }
+  let c1 = on_ntske_failed(&c0, 1000000000);
+  if c1.ntske_backoff_s != 120 || can_run_ntske(&c1, 1000000000 + 59 * 1000000000) || !can_run_ntske(&c1, 1000000000 + 60 * 1000000000) {
+    return 605;
+  }
+  let c2 = on_ntske_failed(&c1, 0);
+  let c3 = on_ntske_failed(&c2, 0);
+  let c4 = on_ntske_failed(&c3, 0);
+  let c5 = on_ntske_failed(&c4, 0);
+  let c6 = on_ntske_failed(&c5, 0);
+  let c7 = on_ntske_failed(&c6, 0);
+  if c2.ntske_backoff_s != 240 || c3.ntske_backoff_s != 480 || c4.ntske_backoff_s != 960 || c5.ntske_backoff_s != 1920 || c6.ntske_backoff_s != 3600 || c7.ntske_backoff_s != 3600 {
+    return 606;
+  }
+  // 607: build_ntsn_kod が valid な KoD を作る
+  let kod = build_ntsn_kod(&new_ntp_time(1234, 5678), &uid).unwrap_or(Bytes.new());
+  if kod.byte_len() != 84 {
+    return 607;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 3 段の純粋試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = group1();
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = group2();
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = group3();
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = group4();
+  if r4 != 0 {
+    return r4;
+  }
+  let r5 = group5();
+  if r5 != 0 {
+    return r5;
+  }
+  let r6 = group6();
+  if r6 != 0 {
+    return r6;
+  }
+  return 0;
+}

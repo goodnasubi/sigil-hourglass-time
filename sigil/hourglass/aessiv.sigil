@@ -1,0 +1,525 @@
+// AEAD_AES_SIV_CMAC_256（RFC 5297 / RFC 4493、IANA AEAD 15）。ADR 0074 決定 3 の第 3 段前提。
+// 秘密添字テーブルを使わない定数時間の AES-128 ブロック暗号の上に、AES-CMAC、S2V、AES-CTR を構成する。
+// 鍵は 32 バイト（前半 16 バイトが CMAC 鍵 K1、後半 16 バイトが CTR 鍵 K2）。
+
+module hourglass.aessiv
+  targets server
+  trust none
+
+pub fn aead_aes_siv_cmac_256_id() -> Int
+  intent "IANA の AEAD_AES_SIV_CMAC_256 の番号（RFC 5297 / RFC 8915）"
+  requires none
+  ensures result == 15
+  effects none
+{
+  return 15;
+}
+
+pub fn siv_key_len() -> Int
+  intent "AEAD_AES_SIV_CMAC_256 の鍵長（バイト）"
+  requires none
+  ensures result == 32
+  effects none
+{
+  return 32;
+}
+
+pub fn siv_tag_len() -> Int
+  intent "AEAD_AES_SIV_CMAC_256 の合成 IV（認証タグ）長（バイト）"
+  requires none
+  ensures result == 16
+  effects none
+{
+  return 16;
+}
+
+pub enum SivError {
+  BadKeyLength,
+  TooManyAssociatedData,
+  CiphertextTooShort,
+  AuthFailed,
+}
+
+pub fn siv_error_code(e: &SivError) -> Int
+  intent "SivError の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match e {
+    SivError.BadKeyLength => 1,
+    SivError.TooManyAssociatedData => 2,
+    SivError.CiphertextTooShort => 3,
+    SivError.AuthFailed => 4,
+  };
+}
+
+// ---- 定数時間 AES-128（FIPS 197、表引きなし） ----
+
+fn aes_xtime(v: Int) -> Int
+  intent "GF(2^8) で 2 を掛ける（定数時間）"
+  requires none
+  ensures none
+  effects none
+{
+  let hi = v >> 7 & 1;
+  return v << 1 & 255 ^ 0 - hi & 27;
+}
+
+fn aes_gmul(a: Int, b: Int) -> Int
+  intent "GF(2^8) で a と b を掛ける（定数時間）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut p = 0;
+  let mut x = a;
+  let mut y = b;
+  let mut i = 0;
+  while i < 8 {
+    let m = 0 - (y & 1) & 255;
+    p = p ^ x & m;
+    x = aes_xtime(x);
+    y = y >> 1;
+    i = i + 1;
+  }
+  return p;
+}
+
+fn aes_sbox(x: Int) -> Int
+  intent "AES の S-box を表引きなしで計算する（定数時間）"
+  requires none
+  ensures none
+  effects none
+{
+  let x2 = aes_gmul(x, x);
+  let x4 = aes_gmul(x2, x2);
+  let x8 = aes_gmul(x4, x4);
+  let x16 = aes_gmul(x8, x8);
+  let x32 = aes_gmul(x16, x16);
+  let x64 = aes_gmul(x32, x32);
+  let x128 = aes_gmul(x64, x64);
+  let mut inv = aes_gmul(x2, x4);
+  inv = aes_gmul(inv, x8);
+  inv = aes_gmul(inv, x16);
+  inv = aes_gmul(inv, x32);
+  inv = aes_gmul(inv, x64);
+  inv = aes_gmul(inv, x128);
+  let r1 = (inv << 1 | inv >> 7) & 255;
+  let r2 = (inv << 2 | inv >> 6) & 255;
+  let r3 = (inv << 3 | inv >> 5) & 255;
+  let r4 = (inv << 4 | inv >> 4) & 255;
+  return inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 99;
+}
+
+fn list_int_at(xs: &List<Int>, i: Int) -> Int
+  intent "List<Int> の i 番目を値として読む（範囲外は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return xs.get(i).map(|x| x + 0).unwrap_or(0);
+}
+
+fn aes128_expand_key(key: &Bytes) -> List<Int>
+  intent "AES-128 の鍵展開（11 ラウンド鍵 = 176 バイト）"
+  requires key.byte_len() == 16
+  ensures result.len() == 176
+  effects none
+{
+  let mut w = List.new();
+  let mut i = 0;
+  while i < 16 {
+    w.push(key.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  let mut rc = 1;
+  let mut n = 4;
+  let mut ctr = 0;
+  while n < 44 {
+    let p = (n - 1) * 4;
+    let mut t0 = list_int_at(&w, p);
+    let mut t1 = list_int_at(&w, p + 1);
+    let mut t2 = list_int_at(&w, p + 2);
+    let mut t3 = list_int_at(&w, p + 3);
+    if ctr == 0 {
+      let u0 = aes_sbox(t1) ^ rc;
+      let u1 = aes_sbox(t2);
+      let u2 = aes_sbox(t3);
+      let u3 = aes_sbox(t0);
+      t0 = u0;
+      t1 = u1;
+      t2 = u2;
+      t3 = u3;
+      rc = aes_xtime(rc);
+    }
+    let q = (n - 4) * 4;
+    let n0 = list_int_at(&w, q) ^ t0;
+    let n1 = list_int_at(&w, q + 1) ^ t1;
+    let n2 = list_int_at(&w, q + 2) ^ t2;
+    let n3 = list_int_at(&w, q + 3) ^ t3;
+    w.push(n0);
+    w.push(n1);
+    w.push(n2);
+    w.push(n3);
+    ctr = ctr + 1;
+    if ctr == 4 {
+      ctr = 0;
+    }
+    n = n + 1;
+  }
+  return w;
+}
+
+fn aes128_encrypt_block(rk: &List<Int>, block: &Bytes) -> Bytes
+  intent "AES-128 で 16 バイトのブロックを 1 つ暗号化する"
+  requires rk.len() == 176 && block.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let mut s = List.new();
+  let mut i = 0;
+  while i < 16 {
+    s.push(block.get(i).unwrap_or(0) ^ list_int_at(&rk, i));
+    i = i + 1;
+  }
+  let mut round = 1;
+  while round <= 10 {
+    let mut t = List.new();
+    let mut c = 0;
+    while c < 4 {
+      let mut r = 0;
+      while r < 4 {
+        let idx = r + 4 * ((c + r) % 4);
+        t.push(aes_sbox(list_int_at(&s, idx)));
+        r = r + 1;
+      }
+      c = c + 1;
+    }
+    let mut u = t.clone();
+    if round < 10 {
+      let mut m = List.new();
+      let mut col = 0;
+      while col < 4 {
+        let a0 = list_int_at(&t, col * 4);
+        let a1 = list_int_at(&t, col * 4 + 1);
+        let a2 = list_int_at(&t, col * 4 + 2);
+        let a3 = list_int_at(&t, col * 4 + 3);
+        m.push(aes_xtime(a0) ^ aes_xtime(a1) ^ a1 ^ a2 ^ a3);
+        m.push(a0 ^ aes_xtime(a1) ^ aes_xtime(a2) ^ a2 ^ a3);
+        m.push(a0 ^ a1 ^ aes_xtime(a2) ^ aes_xtime(a3) ^ a3);
+        m.push(aes_xtime(a0) ^ a0 ^ a1 ^ a2 ^ aes_xtime(a3));
+        col = col + 1;
+      }
+      u = m;
+    }
+    let mut next = List.new();
+    let mut k = 0;
+    while k < 16 {
+      next.push(list_int_at(&u, k) ^ list_int_at(&rk, round * 16 + k));
+      k = k + 1;
+    }
+    s = next;
+    round = round + 1;
+  }
+  let mut out = Bytes.with_capacity(16);
+  let mut j = 0;
+  while j < 16 {
+    out.push(list_int_at(&s, j));
+    j = j + 1;
+  }
+  return out;
+}
+
+// ---- 128 ビットブロック補助演算 ----
+
+fn zero_block() -> Bytes
+  intent "16 バイトのゼロブロックを返す"
+  requires none
+  ensures result.byte_len() == 16
+  effects none
+{
+  let mut b = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 16 {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn xor_block(a: &Bytes, b: &Bytes) -> Bytes
+  intent "16 バイト同士の XOR"
+  requires a.byte_len() == 16 && b.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let mut out = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 16 {
+    out.push(a.get(i).unwrap_or(0) ^ b.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return out;
+}
+
+// RFC 5297 §2.3 / RFC 4493: GF(2^128) 上の 2 倍（Rb = 0x87、定数時間）。
+fn dbl_block(b: &Bytes) -> Bytes
+  intent "128 ビットブロックを左 1 ビットシフトし MSB に応じて 0x87 を XOR する"
+  requires b.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let msb = b.get(0).unwrap_or(0) >> 7 & 1;
+  let mask = 0 - msb & 135;
+  let mut out = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 16 {
+    let cur = b.get(i).unwrap_or(0);
+    let mut next_hi = 0;
+    if i < 15 {
+      next_hi = b.get(i + 1).unwrap_or(0) >> 7 & 1;
+    }
+    let mut v = cur << 1 & 255 | next_hi;
+    if i == 15 {
+      v = v ^ mask;
+    }
+    out.push(v);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn pad_block(data: &Bytes, start: Int) -> Bytes
+  intent "start 以降の 16 バイト未満の末尾に 0x80 と 0x00 パディングを付けて 16 バイトにする"
+  requires 0 <= start && start <= data.byte_len()
+  ensures result.byte_len() == 16
+  effects none
+{
+  let rem = data.byte_len() - start;
+  let mut out = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 16 {
+    if i < rem {
+      out.push(data.get(start + i).unwrap_or(0));
+    } else if i == rem {
+      out.push(128);
+    } else {
+      out.push(0);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// ---- AES-CMAC（RFC 4493） ----
+
+fn aes128_cmac_with_rk(rk: &List<Int>, k1: &Bytes, k2: &Bytes, msg: &Bytes) -> Bytes
+  intent "展開済みラウンド鍵とサブ鍵 K1・K2 で AES-128-CMAC を計算する"
+  requires rk.len() == 176 && k1.byte_len() == 16 && k2.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let len = msg.byte_len();
+  let mut n = 1;
+  let mut complete = false;
+  if len > 0 {
+    n = (len + 15) / 16;
+    complete = len % 16 == 0;
+  }
+  let mut x = zero_block();
+  let mut i = 0;
+  while i < n - 1 {
+    let blk = msg.slice(i * 16, (i + 1) * 16).unwrap_or(zero_block());
+    let y = xor_block(&x, &blk);
+    x = aes128_encrypt_block(&rk, &y);
+    i = i + 1;
+  }
+  let last_start = (n - 1) * 16;
+  let mut m_last = zero_block();
+  if complete {
+    let blk = msg.slice(last_start, last_start + 16).unwrap_or(zero_block());
+    m_last = xor_block(&blk, &k1);
+  } else {
+    let padded = pad_block(&msg, last_start);
+    m_last = xor_block(&padded, &k2);
+  }
+  let y_last = xor_block(&x, &m_last);
+  return aes128_encrypt_block(&rk, &y_last);
+}
+
+// ---- S2V（RFC 5297 §2.4） ----
+
+fn s2v(rk1: &List<Int>, ads: &List<Bytes>, plaintext: &Bytes) -> Bytes
+  intent "RFC 5297 §2.4 の S2V で 16 バイトの合成 IV を計算する"
+  requires rk1.len() == 176
+  ensures result.byte_len() == 16
+  effects none
+{
+  let zero = zero_block();
+  let l = aes128_encrypt_block(&rk1, &zero);
+  let sub_k1 = dbl_block(&l);
+  let sub_k2 = dbl_block(&sub_k1);
+
+  let mut d = aes128_cmac_with_rk(&rk1, &sub_k1, &sub_k2, &zero);
+  let mut i = 0;
+  while i < ads.len() {
+    let ad = ads.get(i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    let cmac_ad = aes128_cmac_with_rk(&rk1, &sub_k1, &sub_k2, &ad);
+    d = xor_block(&dbl_block(&d), &cmac_ad);
+    i = i + 1;
+  }
+  let plen = plaintext.byte_len();
+  if plen >= 16 {
+    let mut t = Bytes.with_capacity(plen);
+    let prefix_len = plen - 16;
+    let mut j = 0;
+    while j < prefix_len {
+      t.push(plaintext.get(j).unwrap_or(0));
+      j = j + 1;
+    }
+    let mut k = 0;
+    while k < 16 {
+      t.push(plaintext.get(prefix_len + k).unwrap_or(0) ^ d.get(k).unwrap_or(0));
+      k = k + 1;
+    }
+    return aes128_cmac_with_rk(&rk1, &sub_k1, &sub_k2, &t);
+  }
+  let t_short = xor_block(&dbl_block(&d), &pad_block(&plaintext, 0));
+  return aes128_cmac_with_rk(&rk1, &sub_k1, &sub_k2, &t_short);
+}
+
+// ---- AES-CTR（RFC 5297 §2.6） ----
+
+fn siv_ctr_init(v: &Bytes) -> Bytes
+  intent "合成 IV から CTR 初期カウンタ Q を作る（bit 31 と bit 63 を 0 にする）"
+  requires v.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let mut q = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 16 {
+    let mut b = v.get(i).unwrap_or(0);
+    if i == 8 || i == 12 {
+      b = b & 127;
+    }
+    q.push(b);
+    i = i + 1;
+  }
+  return q;
+}
+
+fn siv_ctr_inc(q: &Bytes) -> Bytes
+  intent "CTR カウンタの下位 32 ビット（バイト 12..16）を mod 2^32 で 1 増やす"
+  requires q.byte_len() == 16
+  ensures result.byte_len() == 16
+  effects none
+{
+  let mut out = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 12 {
+    out.push(q.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  let mut c = 1;
+  let b15 = q.get(15).unwrap_or(0) + c;
+  let r15 = b15 & 255;
+  c = b15 >> 8;
+  let b14 = q.get(14).unwrap_or(0) + c;
+  let r14 = b14 & 255;
+  c = b14 >> 8;
+  let b13 = q.get(13).unwrap_or(0) + c;
+  let r13 = b13 & 255;
+  c = b13 >> 8;
+  let b12 = q.get(12).unwrap_or(0) + c;
+  let r12 = b12 & 255;
+  out.push(r12);
+  out.push(r13);
+  out.push(r14);
+  out.push(r15);
+  return out;
+}
+
+fn aes128_ctr_xor(rk2: &List<Int>, v: &Bytes, data: &Bytes) -> Bytes
+  intent "RFC 5297 の AES-128-CTR でデータを暗号化・復号する"
+  requires rk2.len() == 176 && v.byte_len() == 16
+  ensures result.byte_len() == data.byte_len()
+  effects none
+{
+  let n = data.byte_len();
+  let mut out = Bytes.with_capacity(n);
+  let mut q = siv_ctr_init(&v);
+  let mut pos = 0;
+  while pos < n {
+    let ks = aes128_encrypt_block(&rk2, &q);
+    let mut j = 0;
+    while j < 16 && pos + j < n {
+      out.push(data.get(pos + j).unwrap_or(0) ^ ks.get(j).unwrap_or(0));
+      j = j + 1;
+    }
+    q = siv_ctr_inc(&q);
+    pos = pos + 16;
+  }
+  return out;
+}
+
+// ---- 公開 API ----
+
+// RFC 5297 §2.6: 32 バイト鍵で AEAD_AES_SIV_CMAC_256 暗号化を行う。出力は V(16 バイト) || 暗号文。
+// Nonce を使う AEAD（RFC 8915）では、ads の末尾要素に nonce を渡す。
+pub fn aes_siv_cmac_256_seal(key: &Secret, ads: &List<Bytes>, plaintext: &Bytes) -> Result<Bytes, SivError>
+  intent "AEAD_AES_SIV_CMAC_256 で暗号化し、合成 IV（16 バイト）+ 暗号文を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if key.byte_len() != 32 {
+    return Err(SivError.BadKeyLength);
+  }
+  if ads.len() > 126 {
+    return Err(SivError.TooManyAssociatedData);
+  }
+  let key_bytes = key.expose();
+  let k1 = key_bytes.slice(0, 16).unwrap_or(zero_block());
+  let k2 = key_bytes.slice(16, 32).unwrap_or(zero_block());
+  let rk1 = aes128_expand_key(&k1);
+  let rk2 = aes128_expand_key(&k2);
+  let v = s2v(&rk1, &ads, &plaintext);
+  let ct = aes128_ctr_xor(&rk2, &v, &plaintext);
+  let mut out = Bytes.with_capacity(16 + ct.byte_len());
+  out.extend(&v);
+  out.extend(&ct);
+  return Ok(out);
+}
+
+// RFC 5297 §2.7: 32 バイト鍵で AEAD_AES_SIV_CMAC_256 復号・検証を行う。入力は V(16 バイト) || 暗号文。
+pub fn aes_siv_cmac_256_open(key: &Secret, ads: &List<Bytes>, sealed: &Bytes) -> Result<Bytes, SivError>
+  intent "AEAD_AES_SIV_CMAC_256 で復号し、合成 IV を定数時間比較で検証して平文を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if key.byte_len() != 32 {
+    return Err(SivError.BadKeyLength);
+  }
+  if ads.len() > 126 {
+    return Err(SivError.TooManyAssociatedData);
+  }
+  if sealed.byte_len() < 16 {
+    return Err(SivError.CiphertextTooShort);
+  }
+  let key_bytes = key.expose();
+  let k1 = key_bytes.slice(0, 16).unwrap_or(zero_block());
+  let k2 = key_bytes.slice(16, 32).unwrap_or(zero_block());
+  let rk1 = aes128_expand_key(&k1);
+  let rk2 = aes128_expand_key(&k2);
+  let v = sealed.slice(0, 16).unwrap_or(zero_block());
+  let ct = sealed.slice(16, sealed.byte_len()).unwrap_or(Bytes.new());
+  let pt = aes128_ctr_xor(&rk2, &v, &ct);
+  let expected = s2v(&rk1, &ads, &pt);
+  if !ct_eq(&v, &expected) {
+    return Err(SivError.AuthFailed);
+  }
+  return Ok(pt);
+}

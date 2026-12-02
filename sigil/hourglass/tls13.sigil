@@ -1,0 +1,1321 @@
+// TLS 1.3（RFC 8446）鍵スケジュール・レコード保護・クライアント／サーバー 1-RTT ハンドシェイク・TLS Exporter（RFC 8446 §7.5 / RFC 5705）。
+// ADR 0074 決定 3 の第 3 段前提: ALPN `ntske/1`、X25519、ECDSA P-256、信頼アンカー・設定名・粗時刻誤差区間・CRL 失効の検証を行う。
+
+module hourglass.tls13
+  targets server
+  trust none
+
+use hourglass.tls_x509.CoarseClock;
+use hourglass.tls_x509.X509Error;
+use hourglass.tls_x509.verify_cert_chain;
+
+pub fn suite_aes_128_gcm_sha256() -> Int
+  intent "TLS_AES_128_GCM_SHA256 (0x1301)"
+  requires none
+  ensures result == 4865
+  effects none
+{
+  return 4865;
+}
+
+pub fn suite_aes_256_gcm_sha384() -> Int
+  intent "TLS_AES_256_GCM_SHA384 (0x1302)"
+  requires none
+  ensures result == 4866
+  effects none
+{
+  return 4866;
+}
+
+pub fn suite_chacha20_poly1305_sha256() -> Int
+  intent "TLS_CHACHA20_POLY1305_SHA256 (0x1303)"
+  requires none
+  ensures result == 4867
+  effects none
+{
+  return 4867;
+}
+
+pub enum TlsError {
+  BadRecord,
+  BadHandshake,
+  UnsupportedVersion,
+  UnsupportedSuite,
+  BadAlpn,
+  MissingKeyShare,
+  CryptoFailed,
+  CertVerifyFailed(X509Error),
+  BadCertVerifySig,
+  BadFinished,
+  UnexpectedMessage,
+  AlertReceived(Int),
+  Incomplete,
+}
+
+pub fn tls_error_code(e: &TlsError) -> Int
+  intent "TlsError の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 13
+  effects none
+{
+  return match e {
+    TlsError.BadRecord => 1,
+    TlsError.BadHandshake => 2,
+    TlsError.UnsupportedVersion => 3,
+    TlsError.UnsupportedSuite => 4,
+    TlsError.BadAlpn => 5,
+    TlsError.MissingKeyShare => 6,
+    TlsError.CryptoFailed => 7,
+    TlsError.CertVerifyFailed(x) => 8,
+    TlsError.BadCertVerifySig => 9,
+    TlsError.BadFinished => 10,
+    TlsError.UnexpectedMessage => 11,
+    TlsError.AlertReceived(a) => 12,
+    TlsError.Incomplete => 13,
+  };
+}
+
+// ---- バイト列補助 ----
+
+fn u16_be(b: &Bytes, p: Int) -> Int
+  intent "2 バイトビッグエンディアン"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 256 + b.get(p + 1).unwrap_or(0);
+}
+
+fn u24_be(b: &Bytes, p: Int) -> Int
+  intent "3 バイトビッグエンディアン"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 65536 + b.get(p + 1).unwrap_or(0) * 256 + b.get(p + 2).unwrap_or(0);
+}
+
+fn push_u16(out: &mut Bytes, v: Int) -> Int
+  intent "2 バイトビッグエンディアン追記"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+fn push_u24(out: &mut Bytes, v: Int) -> Int
+  intent "3 バイトビッグエンディアン追記"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 16 & 255);
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+fn bytes_eq(a: &Bytes, b: &Bytes) -> Bool
+  intent "バイト列の一致判定"
+  requires none
+  ensures none
+  effects none
+{
+  if a.byte_len() != b.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.byte_len() {
+    if a.get(i).unwrap_or(0) != b.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn zero_bytes(n: Int) -> Bytes
+  intent "n バイトのゼロ列を作る"
+  requires 0 <= n
+  ensures result.byte_len() == n
+  effects none
+{
+  let mut b = Bytes.with_capacity(n);
+  let mut i = 0;
+  while i < n {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+// ---- スイート別ハッシュ・HMAC・HKDF（RFC 8446 §7.1） ----
+
+pub fn suite_hash_len(suite: Int) -> Int
+  intent "スイートのハッシュ長（32 または 48）"
+  requires none
+  ensures none
+  effects none
+{
+  if suite == 4866 {
+    return 48;
+  }
+  return 32;
+}
+
+pub fn suite_key_len(suite: Int) -> Int
+  intent "スイートの AEAD 鍵長（16 または 32）"
+  requires none
+  ensures none
+  effects none
+{
+  if suite == 4865 {
+    return 16;
+  }
+  return 32;
+}
+
+pub fn suite_hash(suite: Int, data: &Bytes) -> Bytes
+  intent "スイートに対応するハッシュ（SHA-256 または SHA-384）"
+  requires none
+  ensures none
+  effects none
+{
+  if suite == 4866 {
+    return sha384(&data);
+  }
+  return sha256(&data);
+}
+
+fn hmac_sha256_bytes(key: &Bytes, msg: &Bytes) -> Bytes
+  intent "任意長鍵の HMAC-SHA-256"
+  requires none
+  ensures result.byte_len() == 32
+  effects none
+{
+  let mut kb = key.clone();
+  if kb.byte_len() > 64 {
+    kb = sha256(&kb);
+  }
+  while kb.byte_len() < 64 {
+    kb.push(0);
+  }
+  let mut ipad = Bytes.with_capacity(64 + msg.byte_len());
+  let mut opad = Bytes.with_capacity(96);
+  let mut i = 0;
+  while i < 64 {
+    let b = kb.get(i).unwrap_or(0);
+    ipad.push(b ^ 54);
+    opad.push(b ^ 92);
+    i = i + 1;
+  }
+  ipad.extend(&msg);
+  let inner = sha256(&ipad);
+  opad.extend(&inner);
+  return sha256(&opad);
+}
+
+fn hmac_sha384_bytes(key: &Bytes, msg: &Bytes) -> Bytes
+  intent "任意長鍵の HMAC-SHA-384"
+  requires none
+  ensures result.byte_len() == 48
+  effects none
+{
+  let mut kb = key.clone();
+  if kb.byte_len() > 128 {
+    kb = sha384(&kb);
+  }
+  while kb.byte_len() < 128 {
+    kb.push(0);
+  }
+  let mut ipad = Bytes.with_capacity(128 + msg.byte_len());
+  let mut opad = Bytes.with_capacity(176);
+  let mut i = 0;
+  while i < 128 {
+    let b = kb.get(i).unwrap_or(0);
+    ipad.push(b ^ 54);
+    opad.push(b ^ 92);
+    i = i + 1;
+  }
+  ipad.extend(&msg);
+  let inner = sha384(&ipad);
+  opad.extend(&inner);
+  return sha384(&opad);
+}
+
+pub fn suite_hmac(suite: Int, key: &Bytes, msg: &Bytes) -> Bytes
+  intent "スイートに対応する HMAC"
+  requires none
+  ensures none
+  effects none
+{
+  if suite == 4866 {
+    return hmac_sha384_bytes(&key, &msg);
+  }
+  return hmac_sha256_bytes(&key, &msg);
+}
+
+pub fn hkdf_extract(suite: Int, salt: &Bytes, ikm: &Bytes) -> Bytes
+  intent "RFC 5869 HKDF-Extract"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = salt.clone();
+  if s.byte_len() == 0 {
+    s = zero_bytes(suite_hash_len(suite));
+  }
+  return suite_hmac(suite, &s, &ikm);
+}
+
+pub fn hkdf_expand_label(suite: Int, secret: &Bytes, label: &String, context: &Bytes, out_len: Int) -> Bytes
+  intent "RFC 8446 §7.1 HKDF-Expand-Label"
+  requires 0 <= out_len && out_len <= 255
+  ensures result.byte_len() == out_len
+  effects none
+{
+  let prefix = "tls13 ".as_bytes();
+  let lb = label.as_bytes();
+  let full_len = prefix.byte_len() + lb.byte_len();
+  let mut info = Bytes.with_capacity(2 + 1 + full_len + 1 + context.byte_len());
+  push_u16(&mut info, out_len);
+  info.push(full_len);
+  info.extend(&prefix);
+  info.extend(&lb);
+  info.push(context.byte_len());
+  info.extend(&context);
+
+  let mut okm = Bytes.with_capacity(out_len);
+  let mut t = Bytes.new();
+  let mut counter = 1;
+  while okm.byte_len() < out_len {
+    let mut input = Bytes.with_capacity(t.byte_len() + info.byte_len() + 1);
+    input.extend(&t);
+    input.extend(&info);
+    input.push(counter);
+    t = suite_hmac(suite, &secret, &input);
+    let mut i = 0;
+    while i < t.byte_len() && okm.byte_len() < out_len {
+      okm.push(t.get(i).unwrap_or(0));
+      i = i + 1;
+    }
+    counter = counter + 1;
+  }
+  return okm;
+}
+
+pub fn derive_secret(suite: Int, secret: &Bytes, label: &String, transcript_hash: &Bytes) -> Bytes
+  intent "RFC 8446 §7.1 Derive-Secret"
+  requires none
+  ensures none
+  effects none
+{
+  return hkdf_expand_label(suite, &secret, &label, &transcript_hash, suite_hash_len(suite));
+}
+
+// RFC 8446 §7.5 / RFC 5705: TLS-Exporter(label, context, length)
+pub fn tls_exporter(suite: Int, exporter_master_secret: &Bytes, label: &String, context: &Bytes, out_len: Int) -> Bytes
+  intent "RFC 8446 §7.5 TLS-Exporter で鍵材料を導出する"
+  requires 0 <= out_len && out_len <= 255
+  ensures result.byte_len() == out_len
+  effects none
+{
+  let empty_h = suite_hash(suite, &Bytes.new());
+  let derived = derive_secret(suite, &exporter_master_secret, &label, &empty_h);
+  let ctx_h = suite_hash(suite, &context);
+  return hkdf_expand_label(suite, &derived, &"exporter", &ctx_h, out_len);
+}
+
+// RFC 8915 §5.1: NTS-KE の C2S / S2C 鍵（AEAD_AES_SIV_CMAC_256 = 15、各 32 バイト）を導出する。
+pub fn ntske_export_keys(suite: Int, exporter_master_secret: &Bytes) -> (Secret, Secret)
+  intent "RFC 8915 §5.1 に従い C2S と S2C の 32 バイト鍵を TLS Exporter から導出する"
+  requires none
+  ensures none
+  effects none
+{
+  let label = "EXPORTER-network-time-security";
+  let mut ctx_c2s = Bytes.with_capacity(5);
+  ctx_c2s.push(0);
+  ctx_c2s.push(0);
+  ctx_c2s.push(0);
+  ctx_c2s.push(15);
+  ctx_c2s.push(0);
+  let mut ctx_s2c = Bytes.with_capacity(5);
+  ctx_s2c.push(0);
+  ctx_s2c.push(0);
+  ctx_s2c.push(0);
+  ctx_s2c.push(15);
+  ctx_s2c.push(1);
+  let c2s = tls_exporter(suite, &exporter_master_secret, &label, &ctx_c2s, 32);
+  let s2c = tls_exporter(suite, &exporter_master_secret, &label, &ctx_s2c, 32);
+  return (Secret.from_bytes(c2s), Secret.from_bytes(s2c));
+}
+
+// ---- レコード暗号化・復号（RFC 8446 §5.2） ----
+
+pub struct TrafficKey {
+  suite: Int,
+  key: Bytes,
+  iv: Bytes,
+  seq: Int,
+}
+
+pub fn traffic_key_from_secret(suite: Int, traffic_secret: &Bytes) -> TrafficKey
+  intent "traffic secret から key と iv を導出して TrafficKey を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let k = hkdf_expand_label(suite, &traffic_secret, &"key", &Bytes.new(), suite_key_len(suite));
+  let iv = hkdf_expand_label(suite, &traffic_secret, &"iv", &Bytes.new(), 12);
+  return TrafficKey { suite: suite, key: k, iv: iv, seq: 0 };
+}
+
+fn make_record_nonce(iv: &Bytes, seq: Int) -> Result<Nonce96, TlsError>
+  intent "IV と 64 ビット連番の XOR で 12 バイト Nonce96 を作る"
+  requires iv.byte_len() == 12
+  ensures none
+  effects none
+{
+  let mut nb = Bytes.with_capacity(12);
+  let mut i = 0;
+  while i < 4 {
+    nb.push(iv.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  let mut j = 0;
+  while j < 8 {
+    let shift = (7 - j) * 8;
+    let sb = seq >> shift & 255;
+    nb.push(iv.get(4 + j).unwrap_or(0) ^ sb);
+    j = j + 1;
+  }
+  return Nonce96.from_slice(&nb).map_err(|e| TlsError.CryptoFailed);
+}
+
+fn aead_seal_suite(suite: Int, key_bytes: &Bytes, nonce: Nonce96, aad: &Bytes, pt: &Bytes) -> Result<Bytes, TlsError>
+  intent "スイートに応じて TLS レコードの AEAD 暗号化を行う"
+  requires none
+  ensures none
+  effects none
+{
+  let pt_sec = Secret.from_bytes(pt.clone());
+  let key_sec = Secret.from_bytes(key_bytes.clone());
+  if suite == 4865 {
+    let k = Aes128GcmKey.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    return aes128_gcm_seal(&k, nonce, &aad, &pt_sec).map_err(|e| TlsError.CryptoFailed);
+  }
+  if suite == 4866 {
+    let k = Aes256GcmKey.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    return aes256_gcm_seal(&k, nonce, &aad, &pt_sec).map_err(|e| TlsError.CryptoFailed);
+  }
+  if suite == 4867 {
+    let k = ChaCha20Poly1305Key.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    return chacha20_poly1305_seal(&k, nonce, &aad, &pt_sec).map_err(|e| TlsError.CryptoFailed);
+  }
+  return Err(TlsError.UnsupportedSuite);
+}
+
+fn aead_open_suite(suite: Int, key_bytes: &Bytes, nonce: &Nonce96, aad: &Bytes, ct: &Bytes) -> Result<Bytes, TlsError>
+  intent "スイートに応じて TLS レコードの AEAD 復号を行う"
+  requires none
+  ensures none
+  effects none
+{
+  let key_sec = Secret.from_bytes(key_bytes.clone());
+  if suite == 4865 {
+    let k = Aes128GcmKey.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    let s = aes128_gcm_open(&k, &nonce, &aad, &ct).map_err(|e| TlsError.CryptoFailed)?;
+    return Ok(s.expose());
+  }
+  if suite == 4866 {
+    let k = Aes256GcmKey.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    let s = aes256_gcm_open(&k, &nonce, &aad, &ct).map_err(|e| TlsError.CryptoFailed)?;
+    return Ok(s.expose());
+  }
+  if suite == 4867 {
+    let k = ChaCha20Poly1305Key.from_secret(key_sec).map_err(|e| TlsError.CryptoFailed)?;
+    let s = chacha20_poly1305_open(&k, &nonce, &aad, &ct).map_err(|e| TlsError.CryptoFailed)?;
+    return Ok(s.expose());
+  }
+  return Err(TlsError.UnsupportedSuite);
+}
+
+pub fn seal_record(tk: &TrafficKey, inner_type: Int, payload: &Bytes) -> Result<(TrafficKey, Bytes), TlsError>
+  intent "TLS 1.3 暗号化レコードを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if payload.byte_len() > 16384 {
+    return Err(TlsError.BadRecord);
+  }
+  let mut inner = Bytes.with_capacity(payload.byte_len() + 1);
+  inner.extend(&payload);
+  inner.push(inner_type);
+  let enc_len = inner.byte_len() + 16;
+  let mut aad = Bytes.with_capacity(5);
+  aad.push(23);
+  aad.push(3);
+  aad.push(3);
+  push_u16(&mut aad, enc_len);
+  let nonce = make_record_nonce(&tk.iv, tk.seq)?;
+  let sealed = aead_seal_suite(tk.suite, &tk.key, nonce, &aad, &inner)?;
+  let mut rec = Bytes.with_capacity(5 + sealed.byte_len());
+  rec.extend(&aad);
+  rec.extend(&sealed);
+  let next_tk = TrafficKey { suite: tk.suite, key: tk.key.clone(), iv: tk.iv.clone(), seq: tk.seq + 1 };
+  return Ok((next_tk, rec));
+}
+
+pub fn open_record(tk: &TrafficKey, rec_body: &Bytes) -> Result<(TrafficKey, Int, Bytes), TlsError>
+  intent "TLS 1.3 暗号化レコード本体を復号し、(次の鍵, 内部タイプ, 平文) を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if rec_body.byte_len() < 17 || rec_body.byte_len() > 16640 {
+    return Err(TlsError.BadRecord);
+  }
+  let mut aad = Bytes.with_capacity(5);
+  aad.push(23);
+  aad.push(3);
+  aad.push(3);
+  push_u16(&mut aad, rec_body.byte_len());
+  let nonce = make_record_nonce(&tk.iv, tk.seq)?;
+  let inner = aead_open_suite(tk.suite, &tk.key, &nonce, &aad, &rec_body)?;
+  let mut end = inner.byte_len();
+  while end > 0 && inner.get(end - 1).unwrap_or(0) == 0 {
+    end = end - 1;
+  }
+  if end == 0 {
+    return Err(TlsError.BadRecord);
+  }
+  let inner_type = inner.get(end - 1).unwrap_or(0);
+  let pt = inner.slice(0, end - 1).map_err(|e| TlsError.BadRecord)?;
+  let next_tk = TrafficKey { suite: tk.suite, key: tk.key.clone(), iv: tk.iv.clone(), seq: tk.seq + 1 };
+  return Ok((next_tk, inner_type, pt));
+}
+
+fn wrap_plain_record(rec_type: Int, legacy_ver_minor: Int, payload: &Bytes) -> Bytes
+  intent "平文 TLS レコード（5 バイトヘッダ + 本体）を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(5 + payload.byte_len());
+  out.push(rec_type);
+  out.push(3);
+  out.push(legacy_ver_minor);
+  push_u16(&mut out, payload.byte_len());
+  out.extend(&payload);
+  return out;
+}
+
+fn wrap_handshake_msg(hs_type: Int, body: &Bytes) -> Bytes
+  intent "ハンドシェイクメッセージ（1 バイト種別 + 3 バイト長 + 本体）を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(4 + body.byte_len());
+  out.push(hs_type);
+  push_u24(&mut out, body.byte_len());
+  out.extend(&body);
+  return out;
+}
+
+// 生ストリームから 1 つの TLS レコードを読む。(rec_type, body, next_pos) を返す。
+pub fn read_one_record(buf: &Bytes, pos: Int) -> Result<(Int, Bytes, Int), TlsError>
+  intent "バッファの pos から 1 つの TLS レコードを読む"
+  requires 0 <= pos && pos <= buf.byte_len()
+  ensures none
+  effects none
+{
+  if pos + 5 > buf.byte_len() {
+    return Err(TlsError.Incomplete);
+  }
+  let rtype = buf.get(pos).unwrap_or(0);
+  let major = buf.get(pos + 1).unwrap_or(0);
+  let rlen = u16_be(&buf, pos + 3);
+  if major != 3 || rlen > 16640 {
+    return Err(TlsError.BadRecord);
+  }
+  if pos + 5 + rlen > buf.byte_len() {
+    return Err(TlsError.Incomplete);
+  }
+  let body = buf.slice(pos + 5, pos + 5 + rlen).map_err(|e| TlsError.BadRecord)?;
+  return Ok((rtype, body, pos + 5 + rlen));
+}
+
+// CertificateVerify 署名対象メッセージを作る（RFC 8446 §4.4.3）。
+fn cert_verify_content(transcript_hash: &Bytes) -> Bytes
+  intent "TLS 1.3 server CertificateVerify の署名対象バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let ctx = "TLS 1.3, server CertificateVerify".as_bytes();
+  let mut out = Bytes.with_capacity(64 + ctx.byte_len() + 1 + transcript_hash.byte_len());
+  let mut i = 0;
+  while i < 64 {
+    out.push(32);
+    i = i + 1;
+  }
+  out.extend(&ctx);
+  out.push(0);
+  out.extend(&transcript_hash);
+  return out;
+}
+
+fn compute_finished(suite: Int, base_secret: &Bytes, transcript_hash: &Bytes) -> Bytes
+  intent "RFC 8446 §4.4.4 の Finished verify_data を計算する"
+  requires none
+  ensures none
+  effects none
+{
+  let fk = hkdf_expand_label(suite, &base_secret, &"finished", &Bytes.new(), suite_hash_len(suite));
+  return suite_hmac(suite, &fk, &transcript_hash);
+}
+
+fn is_ipv4_literal(s: &String) -> Bool
+  intent "文字列が IPv4 リテラル（数字とドットのみ）か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 {
+    return false;
+  }
+  let mut dots = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 46 {
+      dots = dots + 1;
+    } else if c < 48 || c > 57 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return dots == 3;
+}
+
+// ---- TLS 1.3 クライアントハンドシェイク ----
+
+// ClientHello レコードと ClientHello ハンドシェイクメッセージ本体（トランスクリプト用）を返す。
+pub fn client_build_hello(server_name: &String, client_random: &Bytes, eph_priv: &Bytes) -> Result<(Bytes, Bytes), TlsError>
+  intent "ALPN ntske/1 付きの TLS 1.3 ClientHello を組み立てる"
+  requires client_random.byte_len() == 32 && eph_priv.byte_len() == 32
+  ensures none
+  effects none
+{
+  let privk = X25519PrivateKey.from_secret(Secret.from_bytes(eph_priv.clone())).map_err(|e| TlsError.CryptoFailed)?;
+  let pubk = x25519_public_key(&privk);
+  let pub_bytes = pubk.as_bytes();
+
+  let mut exts = Bytes.new();
+  // 1. server_name (0x0000) — ホスト名の場合のみ付与（RFC 6066）
+  if server_name.byte_len() > 0 && !is_ipv4_literal(&server_name) {
+    let nb = server_name.as_bytes();
+    let list_len = 1 + 2 + nb.byte_len();
+    push_u16(&mut exts, 0);
+    push_u16(&mut exts, 2 + list_len);
+    push_u16(&mut exts, list_len);
+    exts.push(0);  // host_name
+    push_u16(&mut exts, nb.byte_len());
+    exts.extend(&nb);
+  }
+  // 2. supported_versions (0x002b): TLS 1.3 (0x0304)
+  push_u16(&mut exts, 43);
+  push_u16(&mut exts, 3);
+  exts.push(2);
+  push_u16(&mut exts, 772);
+  // 3. supported_groups (0x000a): x25519 (0x001d)
+  push_u16(&mut exts, 10);
+  push_u16(&mut exts, 4);
+  push_u16(&mut exts, 2);
+  push_u16(&mut exts, 29);
+  // 4. signature_algorithms (0x000d): ecdsa_secp256r1_sha256 (0x0403)
+  push_u16(&mut exts, 13);
+  push_u16(&mut exts, 4);
+  push_u16(&mut exts, 2);
+  push_u16(&mut exts, 1027);
+  // 5. ALPN (0x0010): "ntske/1"
+  let alpn = "ntske/1".as_bytes();
+  push_u16(&mut exts, 16);
+  push_u16(&mut exts, 2 + 1 + alpn.byte_len());
+  push_u16(&mut exts, 1 + alpn.byte_len());
+  exts.push(alpn.byte_len());
+  exts.extend(&alpn);
+  // 6. key_share (0x0033): x25519 公開鍵 32 バイト
+  push_u16(&mut exts, 51);
+  push_u16(&mut exts, 2 + 2 + 2 + 32);
+  push_u16(&mut exts, 2 + 2 + 32);
+  push_u16(&mut exts, 29);
+  push_u16(&mut exts, 32);
+  exts.extend(&pub_bytes);
+
+  let mut body = Bytes.new();
+  push_u16(&mut body, 771);  // legacy_version
+  body.extend(&client_random);
+  body.push(0);  // legacy_session_id length = 0
+  // cipher_suites: 0x1301, 0x1303, 0x1302
+  push_u16(&mut body, 6);
+  push_u16(&mut body, 4865);
+  push_u16(&mut body, 4867);
+  push_u16(&mut body, 4866);
+  // legacy_compression_methods: [0]
+  body.push(1);
+  body.push(0);
+  push_u16(&mut body, exts.byte_len());
+  body.extend(&exts);
+
+  let ch_msg = wrap_handshake_msg(1, &body);
+  let rec = wrap_plain_record(22, 1, &ch_msg);
+  return Ok((rec, ch_msg));
+}
+
+fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
+  intent "ServerHello 本体をパースし (cipher_suite, server_x25519_pub) を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() < 38 {
+    return Err(TlsError.BadHandshake);
+  }
+  // HelloRetryRequest の固定ランダム先頭 4 バイト (CF 21 AD 74) を拒否
+  if body.get(2).unwrap_or(0) == 207 && body.get(3).unwrap_or(0) == 33 && body.get(4).unwrap_or(0) == 173 && body.get(5).unwrap_or(0) == 116 {
+    return Err(TlsError.BadHandshake);
+  }
+  let sid_len = body.get(34).unwrap_or(0);
+  let mut p = 35 + sid_len;
+  if p + 5 > body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let suite = u16_be(&body, p);
+  if suite != 4865 && suite != 4866 && suite != 4867 {
+    return Err(TlsError.UnsupportedSuite);
+  }
+  let comp = body.get(p + 2).unwrap_or(1);
+  if comp != 0 {
+    return Err(TlsError.BadHandshake);
+  }
+  let ext_len = u16_be(&body, p + 3);
+  p = p + 5;
+  if p + ext_len != body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let mut ver_ok = false;
+  let mut peer_pub = Bytes.new();
+  let end = p + ext_len;
+  while p < end {
+    if p + 4 > end {
+      return Err(TlsError.BadHandshake);
+    }
+    let et = u16_be(&body, p);
+    let el = u16_be(&body, p + 2);
+    p = p + 4;
+    if p + el > end {
+      return Err(TlsError.BadHandshake);
+    }
+    if et == 43 {
+      if el != 2 || u16_be(&body, p) != 772 {
+        return Err(TlsError.UnsupportedVersion);
+      }
+      ver_ok = true;
+    } else if et == 51 {
+      if el != 36 || u16_be(&body, p) != 29 || u16_be(&body, p + 2) != 32 {
+        return Err(TlsError.MissingKeyShare);
+      }
+      peer_pub = body.slice(p + 4, p + 36).map_err(|e| TlsError.BadHandshake)?;
+    }
+    p = p + el;
+  }
+  if !ver_ok {
+    return Err(TlsError.UnsupportedVersion);
+  }
+  if peer_pub.byte_len() != 32 {
+    return Err(TlsError.MissingKeyShare);
+  }
+  return Ok((suite, peer_pub));
+}
+
+fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
+  intent "EncryptedExtensions に ALPN ntske/1 が含まれることを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() < 2 {
+    return Err(TlsError.BadHandshake);
+  }
+  let ext_len = u16_be(&body, 0);
+  if 2 + ext_len != body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let want = "ntske/1".as_bytes();
+  let mut alpn_ok = false;
+  let mut p = 2;
+  let end = 2 + ext_len;
+  while p < end {
+    if p + 4 > end {
+      return Err(TlsError.BadHandshake);
+    }
+    let et = u16_be(&body, p);
+    let el = u16_be(&body, p + 2);
+    p = p + 4;
+    if p + el > end {
+      return Err(TlsError.BadHandshake);
+    }
+    if et == 16 {
+      if el < 4 {
+        return Err(TlsError.BadAlpn);
+      }
+      let list_len = u16_be(&body, p);
+      if 2 + list_len != el {
+        return Err(TlsError.BadAlpn);
+      }
+      let plen = body.get(p + 2).unwrap_or(0);
+      if 1 + plen != list_len {
+        return Err(TlsError.BadAlpn);
+      }
+      let proto = body.slice(p + 3, p + 3 + plen).map_err(|e| TlsError.BadAlpn)?;
+      if !bytes_eq(&proto, &want) {
+        return Err(TlsError.BadAlpn);
+      }
+      alpn_ok = true;
+    }
+    p = p + el;
+  }
+  if !alpn_ok {
+    return Err(TlsError.BadAlpn);
+  }
+  return Ok(0);
+}
+
+fn parse_certificate_msg(body: &Bytes) -> Result<List<Bytes>, TlsError>
+  intent "TLS 1.3 Certificate メッセージから DER 証明書一覧を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() < 4 {
+    return Err(TlsError.BadHandshake);
+  }
+  let ctx_len = body.get(0).unwrap_or(0);
+  let mut p = 1 + ctx_len;
+  if p + 3 > body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let list_len = u24_be(&body, p);
+  p = p + 3;
+  if p + list_len != body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let end = p + list_len;
+  let mut certs = List.new();
+  while p < end {
+    if p + 3 > end {
+      return Err(TlsError.BadHandshake);
+    }
+    let clen = u24_be(&body, p);
+    p = p + 3;
+    if p + clen + 2 > end {
+      return Err(TlsError.BadHandshake);
+    }
+    let cder = body.slice(p, p + clen).map_err(|e| TlsError.BadHandshake)?;
+    certs.push(cder);
+    p = p + clen;
+    let ext_len = u16_be(&body, p);
+    p = p + 2 + ext_len;
+    if p > end {
+      return Err(TlsError.BadHandshake);
+    }
+  }
+  return Ok(certs);
+}
+
+pub struct TlsClientDone {
+  suite: Int,
+  c_ap: TrafficKey,
+  s_ap: TrafficKey,
+  exporter_master_secret: Bytes,
+  client_finished_record: Bytes,
+  consumed_bytes: Int,
+}
+
+// サーバーのフライト（ServerHello + [CCS] + 暗号化された EE/Cert/CV/Fin）を処理し、クライアント Finished レコードと確立済み鍵を返す。
+pub fn client_process_server_flight(ch_msg: &Bytes, eph_priv: &Bytes, server_bytes: &Bytes, expected_host: &String, trust_anchors: &List<Bytes>, crls: &List<Bytes>, clock_opt: &Option<CoarseClock>) -> Result<TlsClientDone, TlsError>
+  intent "サーバーの TLS 1.3 ハンドシェイク応答を検証し、アプリケーション鍵と Exporter 秘密を確立する"
+  requires eph_priv.byte_len() == 32
+  ensures none
+  effects none
+{
+  let mut pos = 0;
+  // 1. ServerHello レコードを読む
+  let (rt1, rb1, np1) = read_one_record(&server_bytes, pos)?;
+  pos = np1;
+  if rt1 == 21 && rb1.byte_len() >= 2 {
+    return Err(TlsError.AlertReceived(rb1.get(1).unwrap_or(0)));
+  }
+  if rt1 != 22 || rb1.byte_len() < 4 || rb1.get(0).unwrap_or(0) != 2 {
+    return Err(TlsError.UnexpectedMessage);
+  }
+  let sh_len = u24_be(&rb1, 1);
+  if 4 + sh_len != rb1.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let sh_body = rb1.slice(4, 4 + sh_len).map_err(|e| TlsError.BadHandshake)?;
+  let (suite, peer_pub_bytes) = parse_server_hello(&sh_body)?;
+
+  // X25519 共有秘密の計算
+  let privk = X25519PrivateKey.from_secret(Secret.from_bytes(eph_priv.clone())).map_err(|e| TlsError.CryptoFailed)?;
+  let pubk = X25519PublicKey.from_bytes(peer_pub_bytes).map_err(|e| TlsError.CryptoFailed)?;
+  let shared = x25519_shared_secret(&privk, &pubk).map_err(|e| TlsError.CryptoFailed)?;
+
+  let mut transcript = Bytes.new();
+  transcript.extend(&ch_msg);
+  transcript.extend(&rb1);
+
+  let hlen = suite_hash_len(suite);
+  let early = hkdf_extract(suite, &zero_bytes(hlen), &zero_bytes(hlen));
+  let empty_h = suite_hash(suite, &Bytes.new());
+  let derived1 = derive_secret(suite, &early, &"derived", &empty_h);
+  let hs_secret = hkdf_extract(suite, &derived1, &shared.expose());
+  let ch_sh_hash = suite_hash(suite, &transcript);
+  let c_hs_traffic = derive_secret(suite, &hs_secret, &"c hs traffic", &ch_sh_hash);
+  let s_hs_traffic = derive_secret(suite, &hs_secret, &"s hs traffic", &ch_sh_hash);
+  let c_hs_key = traffic_key_from_secret(suite, &c_hs_traffic);
+  let mut s_hs_key = traffic_key_from_secret(suite, &s_hs_traffic);
+
+  // 2. 暗号化ハンドシェイクメッセージを集める（CCS は読み飛ばす）
+  let mut hs_buf = Bytes.new();
+  let mut hs_pos = 0;
+  let mut got_ee = false;
+  let mut got_cert = false;
+  let mut got_cv = false;
+  let mut got_fin = false;
+  let mut leaf_pub = Bytes.new();
+
+  while !got_fin {
+    // hs_buf に完全なハンドシェイクメッセージが無ければ次のレコードを復号して足す
+    let mut need_more = false;
+    if hs_pos + 4 > hs_buf.byte_len() {
+      need_more = true;
+    } else {
+      let mlen = u24_be(&hs_buf, hs_pos + 1);
+      if hs_pos + 4 + mlen > hs_buf.byte_len() {
+        need_more = true;
+      }
+    }
+    if need_more {
+      let (rt, rb, np) = read_one_record(&server_bytes, pos)?;
+      pos = np;
+      if rt == 20 {
+        // ChangeCipherSpec は無視
+      } else if rt == 21 && rb.byte_len() >= 2 {
+        return Err(TlsError.AlertReceived(rb.get(1).unwrap_or(0)));
+      } else if rt == 23 {
+        let (next_k, itype, pt) = open_record(&s_hs_key, &rb)?;
+        s_hs_key = next_k;
+        if itype == 21 && pt.byte_len() >= 2 {
+          return Err(TlsError.AlertReceived(pt.get(1).unwrap_or(0)));
+        }
+        if itype != 22 {
+          return Err(TlsError.UnexpectedMessage);
+        }
+        hs_buf.extend(&pt);
+      } else {
+        return Err(TlsError.UnexpectedMessage);
+      }
+    } else {
+      let mtype = hs_buf.get(hs_pos).unwrap_or(0);
+      let mlen = u24_be(&hs_buf, hs_pos + 1);
+      let full_msg = hs_buf.slice(hs_pos, hs_pos + 4 + mlen).map_err(|e| TlsError.BadHandshake)?;
+      let mbody = hs_buf.slice(hs_pos + 4, hs_pos + 4 + mlen).map_err(|e| TlsError.BadHandshake)?;
+      hs_pos = hs_pos + 4 + mlen;
+
+      if !got_ee {
+        if mtype != 8 {
+          return Err(TlsError.UnexpectedMessage);
+        }
+        check_ee_alpn(&mbody)?;
+        transcript.extend(&full_msg);
+        got_ee = true;
+      } else if !got_cert {
+        if mtype != 11 {
+          return Err(TlsError.UnexpectedMessage);
+        }
+        let chain = parse_certificate_msg(&mbody)?;
+        let leaf = verify_cert_chain(&chain, &trust_anchors, &crls, &expected_host, &clock_opt).map_err(|e| TlsError.CertVerifyFailed(e))?;
+        leaf_pub = leaf.public_key;
+        transcript.extend(&full_msg);
+        got_cert = true;
+      } else if !got_cv {
+        if mtype != 15 {
+          return Err(TlsError.UnexpectedMessage);
+        }
+        if mbody.byte_len() < 4 {
+          return Err(TlsError.BadCertVerifySig);
+        }
+        let sig_alg = u16_be(&mbody, 0);
+        let sig_len = u16_be(&mbody, 2);
+        if sig_alg != 1027 || 4 + sig_len != mbody.byte_len() {
+          return Err(TlsError.BadCertVerifySig);
+        }
+        let sig_bytes = mbody.slice(4, 4 + sig_len).map_err(|e| TlsError.BadCertVerifySig)?;
+        let cv_msg = cert_verify_content(&suite_hash(suite, &transcript));
+        let pk = EcdsaP256PublicKey.from_bytes(&leaf_pub).map_err(|e| TlsError.BadCertVerifySig)?;
+        let sig = EcdsaP256Signature.from_der(&sig_bytes).map_err(|e| TlsError.BadCertVerifySig)?;
+        if !ecdsa_p256_verify(&pk, &cv_msg, &sig) {
+          return Err(TlsError.BadCertVerifySig);
+        }
+        transcript.extend(&full_msg);
+        got_cv = true;
+      } else {
+        if mtype != 20 {
+          return Err(TlsError.UnexpectedMessage);
+        }
+        let expected_vd = compute_finished(suite, &s_hs_traffic, &suite_hash(suite, &transcript));
+        if !ct_eq(&mbody, &expected_vd) {
+          return Err(TlsError.BadFinished);
+        }
+        transcript.extend(&full_msg);
+        got_fin = true;
+      }
+    }
+  }
+
+  // 3. Application keys & Exporter Master Secret
+  let ch_sf_hash = suite_hash(suite, &transcript);
+  let derived2 = derive_secret(suite, &hs_secret, &"derived", &empty_h);
+  let master = hkdf_extract(suite, &derived2, &zero_bytes(hlen));
+  let c_ap_traffic = derive_secret(suite, &master, &"c ap traffic", &ch_sf_hash);
+  let s_ap_traffic = derive_secret(suite, &master, &"s ap traffic", &ch_sf_hash);
+  let exp_master = derive_secret(suite, &master, &"exp master", &ch_sf_hash);
+  let c_ap = traffic_key_from_secret(suite, &c_ap_traffic);
+  let s_ap = traffic_key_from_secret(suite, &s_ap_traffic);
+
+  // 4. Client Finished レコード
+  let c_vd = compute_finished(suite, &c_hs_traffic, &ch_sf_hash);
+  let c_fin_msg = wrap_handshake_msg(20, &c_vd);
+  let (unused_k, c_fin_rec) = seal_record(&c_hs_key, 22, &c_fin_msg)?;
+
+  return Ok(TlsClientDone { suite: suite, c_ap: c_ap, s_ap: s_ap, exporter_master_secret: exp_master, client_finished_record: c_fin_rec, consumed_bytes: pos });
+}
+
+// ---- TLS 1.3 サーバーハンドシェイク ----
+
+pub struct TlsServerPending {
+  suite: Int,
+  c_hs_key: TrafficKey,
+  c_hs_traffic: Bytes,
+  ch_sf_hash: Bytes,
+  c_ap: TrafficKey,
+  s_ap: TrafficKey,
+  exporter_master_secret: Bytes,
+  server_flight_bytes: Bytes,
+}
+
+pub struct TlsServerDone {
+  suite: Int,
+  c_ap: TrafficKey,
+  s_ap: TrafficKey,
+  exporter_master_secret: Bytes,
+  consumed_bytes: Int,
+}
+
+fn parse_client_hello(body: &Bytes) -> Result<(Bytes, Int, Bytes), TlsError>
+  intent "ClientHello 本体をパースし (session_id, selected_suite, peer_x25519_pub) を返す。ALPN ntske/1 必須"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() < 42 {
+    return Err(TlsError.BadHandshake);
+  }
+  let sid_len = body.get(34).unwrap_or(0);
+  if sid_len > 32 || 35 + sid_len + 2 > body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let sid = body.slice(35, 35 + sid_len).map_err(|e| TlsError.BadHandshake)?;
+  let mut p = 35 + sid_len;
+  let cs_len = u16_be(&body, p);
+  p = p + 2;
+  if cs_len < 2 || cs_len % 2 != 0 || p + cs_len > body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let mut has_1301 = false;
+  let mut has_1302 = false;
+  let mut has_1303 = false;
+  let mut ci = 0;
+  while ci < cs_len {
+    let cs = u16_be(&body, p + ci);
+    if cs == 4865 {
+      has_1301 = true;
+    } else if cs == 4866 {
+      has_1302 = true;
+    } else if cs == 4867 {
+      has_1303 = true;
+    }
+    ci = ci + 2;
+  }
+  let mut suite = 0;
+  if has_1301 {
+    suite = 4865;
+  } else if has_1303 {
+    suite = 4867;
+  } else if has_1302 {
+    suite = 4866;
+  } else {
+    return Err(TlsError.UnsupportedSuite);
+  }
+  p = p + cs_len;
+  if p >= body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let comp_len = body.get(p).unwrap_or(0);
+  p = p + 1 + comp_len;
+  if p + 2 > body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let ext_len = u16_be(&body, p);
+  p = p + 2;
+  if p + ext_len != body.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let end = p + ext_len;
+  let want_alpn = "ntske/1".as_bytes();
+  let mut ver_ok = false;
+  let mut alpn_ok = false;
+  let mut peer_pub = Bytes.new();
+  while p < end {
+    if p + 4 > end {
+      return Err(TlsError.BadHandshake);
+    }
+    let et = u16_be(&body, p);
+    let el = u16_be(&body, p + 2);
+    p = p + 4;
+    if p + el > end {
+      return Err(TlsError.BadHandshake);
+    }
+    if et == 43 && el >= 3 {
+      let vl = body.get(p).unwrap_or(0);
+      let mut vi = 1;
+      while vi + 1 <= vl && vi + 1 < el {
+        if u16_be(&body, p + vi) == 772 {
+          ver_ok = true;
+        }
+        vi = vi + 2;
+      }
+    } else if et == 16 && el >= 3 {
+      let al = u16_be(&body, p);
+      let mut ai = 2;
+      while ai < 2 + al && ai < el {
+        let pl = body.get(p + ai).unwrap_or(0);
+        if ai + 1 + pl <= el {
+          let proto = body.slice(p + ai + 1, p + ai + 1 + pl).map_err(|e| TlsError.BadAlpn)?;
+          if bytes_eq(&proto, &want_alpn) {
+            alpn_ok = true;
+          }
+        }
+        ai = ai + 1 + pl;
+      }
+    } else if et == 51 && el >= 2 {
+      let kl = u16_be(&body, p);
+      let mut ki = 2;
+      while ki + 4 <= 2 + kl && ki + 4 <= el {
+        let grp = u16_be(&body, p + ki);
+        let klen = u16_be(&body, p + ki + 2);
+        if grp == 29 && klen == 32 && ki + 4 + 32 <= el {
+          peer_pub = body.slice(p + ki + 4, p + ki + 36).map_err(|e| TlsError.BadHandshake)?;
+        }
+        ki = ki + 4 + klen;
+      }
+    }
+    p = p + el;
+  }
+  if !ver_ok {
+    return Err(TlsError.UnsupportedVersion);
+  }
+  if !alpn_ok {
+    return Err(TlsError.BadAlpn);
+  }
+  if peer_pub.byte_len() != 32 {
+    return Err(TlsError.MissingKeyShare);
+  }
+  return Ok((sid, suite, peer_pub));
+}
+
+pub fn server_process_client_hello(client_bytes: &Bytes, server_random: &Bytes, eph_priv: &Bytes, cert_chain_ders: &List<Bytes>, server_ecdsa_priv: &Bytes) -> Result<TlsServerPending, TlsError>
+  intent "ClientHello を検証し、ServerHello〜Server Finished の応答と保留状態を返す"
+  requires server_random.byte_len() == 32 && eph_priv.byte_len() == 32 && server_ecdsa_priv.byte_len() == 32
+  ensures none
+  effects none
+{
+  let (rt, rb, np) = read_one_record(&client_bytes, 0)?;
+  if rt != 22 || rb.byte_len() < 4 || rb.get(0).unwrap_or(0) != 1 {
+    return Err(TlsError.UnexpectedMessage);
+  }
+  let ch_len = u24_be(&rb, 1);
+  if 4 + ch_len != rb.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  let ch_body = rb.slice(4, 4 + ch_len).map_err(|e| TlsError.BadHandshake)?;
+  let (sid, suite, peer_pub_bytes) = parse_client_hello(&ch_body)?;
+
+  let privk = X25519PrivateKey.from_secret(Secret.from_bytes(eph_priv.clone())).map_err(|e| TlsError.CryptoFailed)?;
+  let srv_pub = x25519_public_key(&privk).as_bytes();
+  let peer_pub = X25519PublicKey.from_bytes(peer_pub_bytes).map_err(|e| TlsError.CryptoFailed)?;
+  let shared = x25519_shared_secret(&privk, &peer_pub).map_err(|e| TlsError.CryptoFailed)?;
+
+  // ServerHello
+  let mut sh_exts = Bytes.new();
+  push_u16(&mut sh_exts, 43);
+  push_u16(&mut sh_exts, 2);
+  push_u16(&mut sh_exts, 772);
+  push_u16(&mut sh_exts, 51);
+  push_u16(&mut sh_exts, 36);
+  push_u16(&mut sh_exts, 29);
+  push_u16(&mut sh_exts, 32);
+  sh_exts.extend(&srv_pub);
+
+  let mut sh_body = Bytes.new();
+  push_u16(&mut sh_body, 771);
+  sh_body.extend(&server_random);
+  sh_body.push(sid.byte_len());
+  sh_body.extend(&sid);
+  push_u16(&mut sh_body, suite);
+  sh_body.push(0);
+  push_u16(&mut sh_body, sh_exts.byte_len());
+  sh_body.extend(&sh_exts);
+  let sh_msg = wrap_handshake_msg(2, &sh_body);
+  let sh_rec = wrap_plain_record(22, 3, &sh_msg);
+
+  let mut transcript = Bytes.new();
+  transcript.extend(&rb);
+  transcript.extend(&sh_msg);
+
+  let hlen = suite_hash_len(suite);
+  let early = hkdf_extract(suite, &zero_bytes(hlen), &zero_bytes(hlen));
+  let empty_h = suite_hash(suite, &Bytes.new());
+  let derived1 = derive_secret(suite, &early, &"derived", &empty_h);
+  let hs_secret = hkdf_extract(suite, &derived1, &shared.expose());
+  let ch_sh_hash = suite_hash(suite, &transcript);
+  let c_hs_traffic = derive_secret(suite, &hs_secret, &"c hs traffic", &ch_sh_hash);
+  let s_hs_traffic = derive_secret(suite, &hs_secret, &"s hs traffic", &ch_sh_hash);
+  let c_hs_key = traffic_key_from_secret(suite, &c_hs_traffic);
+  let mut s_hs_key = traffic_key_from_secret(suite, &s_hs_traffic);
+
+  // EncryptedExtensions (ALPN ntske/1)
+  let alpn = "ntske/1".as_bytes();
+  let mut ee_body = Bytes.new();
+  push_u16(&mut ee_body, 4 + 2 + 1 + alpn.byte_len());
+  push_u16(&mut ee_body, 16);
+  push_u16(&mut ee_body, 2 + 1 + alpn.byte_len());
+  push_u16(&mut ee_body, 1 + alpn.byte_len());
+  ee_body.push(alpn.byte_len());
+  ee_body.extend(&alpn);
+  let ee_msg = wrap_handshake_msg(8, &ee_body);
+  transcript.extend(&ee_msg);
+
+  // Certificate
+  let mut entries = Bytes.new();
+  let mut ci = 0;
+  while ci < cert_chain_ders.len() {
+    let cder = cert_chain_ders.get(ci).map(|x| x.clone()).unwrap_or(Bytes.new());
+    push_u24(&mut entries, cder.byte_len());
+    entries.extend(&cder);
+    push_u16(&mut entries, 0);
+    ci = ci + 1;
+  }
+  let mut cert_body = Bytes.new();
+  cert_body.push(0);  // request_context = ""
+  push_u24(&mut cert_body, entries.byte_len());
+  cert_body.extend(&entries);
+  let cert_msg = wrap_handshake_msg(11, &cert_body);
+  transcript.extend(&cert_msg);
+
+  // CertificateVerify (ECDSA P-256)
+  let cv_content = cert_verify_content(&suite_hash(suite, &transcript));
+  let ecdsa_priv = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(server_ecdsa_priv.clone())).map_err(|e| TlsError.CryptoFailed)?;
+  let sig = ecdsa_p256_sign(&ecdsa_priv, &cv_content).map_err(|e| TlsError.CryptoFailed)?;
+  let sig_der = sig.to_der();
+  let mut cv_body = Bytes.new();
+  push_u16(&mut cv_body, 1027);
+  push_u16(&mut cv_body, sig_der.byte_len());
+  cv_body.extend(&sig_der);
+  let cv_msg = wrap_handshake_msg(15, &cv_body);
+  transcript.extend(&cv_msg);
+
+  // Server Finished
+  let s_vd = compute_finished(suite, &s_hs_traffic, &suite_hash(suite, &transcript));
+  let s_fin_msg = wrap_handshake_msg(20, &s_vd);
+  transcript.extend(&s_fin_msg);
+
+  let mut enc_hs = Bytes.new();
+  enc_hs.extend(&ee_msg);
+  enc_hs.extend(&cert_msg);
+  enc_hs.extend(&cv_msg);
+  enc_hs.extend(&s_fin_msg);
+  let (next_sk, enc_rec) = seal_record(&s_hs_key, 22, &enc_hs)?;
+  s_hs_key = next_sk;
+
+  let mut flight = Bytes.with_capacity(sh_rec.byte_len() + enc_rec.byte_len());
+  flight.extend(&sh_rec);
+  flight.extend(&enc_rec);
+
+  let ch_sf_hash = suite_hash(suite, &transcript);
+  let derived2 = derive_secret(suite, &hs_secret, &"derived", &empty_h);
+  let master = hkdf_extract(suite, &derived2, &zero_bytes(hlen));
+  let c_ap_traffic = derive_secret(suite, &master, &"c ap traffic", &ch_sf_hash);
+  let s_ap_traffic = derive_secret(suite, &master, &"s ap traffic", &ch_sf_hash);
+  let exp_master = derive_secret(suite, &master, &"exp master", &ch_sf_hash);
+
+  return Ok(TlsServerPending { suite: suite, c_hs_key: c_hs_key, c_hs_traffic: c_hs_traffic, ch_sf_hash: ch_sf_hash, c_ap: traffic_key_from_secret(suite, &c_ap_traffic), s_ap: traffic_key_from_secret(suite, &s_ap_traffic), exporter_master_secret: exp_master, server_flight_bytes: flight });
+}
+
+pub fn server_finish_handshake(pending: &TlsServerPending, client_fin_bytes: &Bytes) -> Result<TlsServerDone, TlsError>
+  intent "クライアント Finished を検証して TLS 1.3 ハンドシェイクを完了する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut pos = 0;
+  let mut done = false;
+  let mut c_hs_key = pending.c_hs_key.clone();
+  while !done {
+    let (rt, rb, np) = read_one_record(&client_fin_bytes, pos)?;
+    pos = np;
+    if rt == 20 {
+      // CCS は無視
+    } else if rt == 21 && rb.byte_len() >= 2 {
+      return Err(TlsError.AlertReceived(rb.get(1).unwrap_or(0)));
+    } else if rt == 23 {
+      let (nk, itype, pt) = open_record(&c_hs_key, &rb)?;
+      c_hs_key = nk;
+      if itype != 22 || pt.byte_len() < 4 || pt.get(0).unwrap_or(0) != 20 {
+        return Err(TlsError.UnexpectedMessage);
+      }
+      let flen = u24_be(&pt, 1);
+      if 4 + flen != pt.byte_len() {
+        return Err(TlsError.BadFinished);
+      }
+      let got_vd = pt.slice(4, 4 + flen).map_err(|e| TlsError.BadFinished)?;
+      let want_vd = compute_finished(pending.suite, &pending.c_hs_traffic, &pending.ch_sf_hash);
+      if !ct_eq(&got_vd, &want_vd) {
+        return Err(TlsError.BadFinished);
+      }
+      done = true;
+    } else {
+      return Err(TlsError.UnexpectedMessage);
+    }
+  }
+  return Ok(TlsServerDone { suite: pending.suite, c_ap: pending.c_ap.clone(), s_ap: pending.s_ap.clone(), exporter_master_secret: pending.exporter_master_secret.clone(), consumed_bytes: pos });
+}

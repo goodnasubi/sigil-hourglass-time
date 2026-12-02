@@ -1,0 +1,132 @@
+// プロセスの起動と、時刻の準備完了の分離（ADR 0074 決定 5・第 4 段）。入出力を持たない純粋な部品。
+// 起動（プロセスが動いている）と準備完了（検証用の時刻を供給できる）は別の状態として公開する。
+// 再起動後は時計・観測器を作り直し、改めて同期を確認できるまで、検証用の時刻を供給しない（fail-closed）。
+// 準備完了 = 起動済み かつ 観測器が信頼 かつ supply が供給できる（同期または有効なホールドオーバーで、誤差上限が 500 ms 以下）。
+
+module hourglass.readiness
+  targets server
+  trust none
+
+use hourglass.observe.Obs;
+use hourglass.observe.Observation;
+use hourglass.observe.Observer;
+use hourglass.observe.observe;
+use hourglass.observe.observer_new;
+use hourglass.observe.trusted;
+use hourglass.state.Clock;
+use hourglass.state.Event;
+use hourglass.state.apply;
+use hourglass.state.new_clock;
+use hourglass.supply.Supply;
+use hourglass.supply.Unavailable;
+use hourglass.supply.supply;
+use hourglass.supply.unavailable_code;
+
+pub struct Boot {
+  started: Bool,
+  clock: Clock,
+  observer: Observer,
+}
+
+pub fn boot_new() -> Boot
+  intent "起動前（プロセスは動いていない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Boot { started: false, clock: new_clock(), observer: observer_new() };
+}
+
+// 起動・再起動: 時計と観測器を作り直す（以前の同期を引き継がない）。
+pub fn start(b: &Boot) -> Boot
+  intent "起動または再起動（時計と観測器を未同期・未観測に戻す）"
+  requires none
+  ensures none
+  effects none
+{
+  return Boot { started: true, clock: new_clock(), observer: observer_new() };
+}
+
+// 公開する状態: 0 未起動・1 起動済み（時刻は未準備）・2 時刻準備完了。
+pub fn process_state(b: &Boot, mono_now: Int, read_error_ns: Int) -> Int
+  intent "起動と時刻準備完了を分けた状態の番号（0 未起動・1 起動済み・2 時刻準備完了）"
+  requires none
+  ensures 0 <= result && result <= 2
+  effects none
+{
+  if !b.started {
+    return 0;
+  }
+  return match gated_supply(&b, mono_now, read_error_ns) {
+    Supply.Available(iv) => 2,
+    Supply.NotAvailable(u) => 1,
+  };
+}
+
+// 検証用の時刻の供給。起動前・観測器が信頼を取り消した間は供給しない（品質が不明として扱う）。
+pub fn gated_supply(b: &Boot, mono_now: Int, read_error_ns: Int) -> Supply
+  intent "起動済みで観測器が信頼しているときだけ supply を通す（それ以外は供給しない）"
+  requires none
+  ensures none
+  effects none
+{
+  if !b.started {
+    return Supply.NotAvailable(Unavailable.Unsynced);
+  }
+  if !trusted(&b.observer) {
+    return Supply.NotAvailable(Unavailable.QualityUnknown);
+  }
+  return supply(&b.clock, mono_now, read_error_ns);
+}
+
+// 準備完了でないときの理由の番号（供給できる場合は 0。起動前は 1、そのほかは unavailable_code に 10 を足す）。
+pub fn not_ready_reason(b: &Boot, mono_now: Int, read_error_ns: Int) -> Int
+  intent "準備完了でない理由の番号（0 準備完了・1 起動前・11〜14 供給できない理由）"
+  requires none
+  ensures none
+  effects none
+{
+  if !b.started {
+    return 1;
+  }
+  return match gated_supply(&b, mono_now, read_error_ns) {
+    Supply.Available(iv) => 0,
+    Supply.NotAvailable(u) => 10 + unavailable_code(&u),
+  };
+}
+
+// 認証済みの有効な測定を受ける: 時計（同期）と観測器の両方を更新する。utc_ns は推定 UTC（測定時点）、osc は発振器の誤差の上限（不明なら None）。
+pub fn on_measurement(b: &Boot, offset_ns: Int, bound_ns: Int, utc_ns: Int, osc: Option<Int>, mono_now: Int, ts: &String) -> (Boot, Observation)
+  intent "有効な測定で、時計と観測器を更新する"
+  requires none
+  ensures none
+  effects none
+{
+  let ck = apply(&b.clock, &Event.Measured(utc_ns, bound_ns, osc), mono_now);
+  let ob = observe(&b.observer, &Obs.Measured(offset_ns, bound_ns), &ts);
+  let nb = Boot { started: b.started, clock: ck, observer: ob.next.clone() };
+  return (nb, ob);
+}
+
+// 信頼の取り消し（認証の失敗・時刻源の信頼の喪失・時計の不連続）: 時計は未同期に、観測器は ERROR に。
+pub fn on_revoked(b: &Boot, mono_now: Int, ts: &String) -> (Boot, Observation)
+  intent "信頼の取り消しで、時計を未同期にし、観測器を ERROR にする"
+  requires none
+  ensures none
+  effects none
+{
+  let ck = apply(&b.clock, &Event.TrustRevoked, mono_now);
+  let ob = observe(&b.observer, &Obs.Revoked, &ts);
+  let nb = Boot { started: b.started, clock: ck, observer: ob.next.clone() };
+  return (nb, ob);
+}
+
+// 取得の途絶え: 時計はホールドオーバーへ（観測器は変えない。誤差上限が増えて 500 ms を超えたら supply が止める）。
+pub fn on_lost(b: &Boot, mono_now: Int) -> Boot
+  intent "取得の途絶え（ホールドオーバーへ）"
+  requires none
+  ensures none
+  effects none
+{
+  return Boot { started: b.started, clock: apply(&b.clock, &Event.Lost, mono_now), observer: b.observer.clone() };
+}

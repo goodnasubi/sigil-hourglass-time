@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 STAGE2 = {"ntpnet.sigil", "ntpserver.sigil", "ntpclient.sigil", "ratelimit.sigil", "sources.sigil"}
+STAGE4 = {"hostclock.sigil", "observe.sigil", "readiness.sigil"}
 STAGE3 = {"aessiv.sigil", "tls_x509.sigil", "tls13.sigil", "ntske.sigil", "nts.sigil", "ntsclient.sigil", "ntsserver.sigil"}
 
 # (ファイル, 元の記述, 壊した記述, 守っている規則)
@@ -79,6 +80,31 @@ MUTATIONS = [
     ("hourglass/ntsclient.sigil", "if remaining_cookies < cookie_low_watermark() {", "if remaining_cookies <= cookie_low_watermark() {", "cookie 補充優先の境界（残り 4 個未満）"),
     ("hourglass/ntsclient.sigil", "if next_b > ntske_backoff_max_s() {", "if next_b > ntske_backoff_max_s() + 1000 {", "NTS-KE 再接続バックオフの上限 3,600 秒"),
     ("hourglass/ntsclient.sigil", "        NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_plaintext_downgrade())),", "        NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_bad_packet())),", "平文降格の理由コード"),
+    # 第 4 段（試験は hourtest/hosttest.sigil。PR #6 の P2 修正は hourtest/ntsfixtest.sigil）
+    ("hourglass/hostclock.sigil", "if !p.enabled || offset_ns == 0 {", "if offset_ns == 0 {", "既定は補正しない"),
+    ("hourglass/hostclock.sigil", "    Authority.Listener => {\n      return Plan.Denied;", "    Authority.Listener => {\n      return Plan.Estimate;", "待ち受けのプロセスには補正の権限を与えない"),
+    ("hourglass/hostclock.sigil", "let big = abs(offset_ns) >= p.step_threshold_ns;", "let big = abs(offset_ns) > p.step_threshold_ns;", "step のしきい値（128 ms）の境界"),
+    ("hourglass/hostclock.sigil", "      if big {\n        return Plan.Reacquire;", "      if big {\n        return Plan.Step(0 - offset_ns);", "稼働中は step しない（再取得へ）"),
+    ("hourglass/hostclock.sigil", "  if want > p.max_slew_ppb {\n    return p.max_slew_ppb;", "  if want > p.max_slew_ppb {\n    return p.max_slew_ppb + 1;", "slew の速さの上限 500 ppm"),
+    ("hourglass/hostclock.sigil", "return abs(wall_ns - prev_wall_ns - (mono_ns - prev_mono_ns)) > tolerance_ns;", "return abs(wall_ns - prev_wall_ns - (mono_ns - prev_mono_ns)) >= tolerance_ns;", "壁時計の不連続の許容の境界"),
+    ("hourglass/hostclock.sigil", "return abs(drift) + uncertainty <= assumed_ppb;", "return abs(drift) <= assumed_ppb;", "発振器の仮定の確認に壁時計の分解能を含める"),
+    ("hourglass/observe.sigil", "if off >= warn_offset_ns() {", "if off > warn_offset_ns() {", "WARN は 100 ms 以上"),
+    ("hourglass/observe.sigil", "if bound > error_bound_ns() {", "if bound >= error_bound_ns() {", "ERROR は残留誤差上限 500 ms 超"),
+    ("hourglass/observe.sigil", "if streak >= recover_streak() {", "if streak > recover_streak() {", "回復は有効な測定が 3 回連続"),
+    ("hourglass/observe.sigil", "let good = off < recover_offset_ns() && bound <= recover_bound_ns();", "let good = off <= recover_offset_ns() && bound <= recover_bound_ns();", "回復の絶対オフセットは 80 ms 未満"),
+    ("hourglass/observe.sigil", "let good = off < recover_offset_ns() && bound <= recover_bound_ns();", "let good = off < recover_offset_ns() && bound < recover_bound_ns();", "回復の残留誤差上限は 400 ms 以下"),
+    ("hourglass/observe.sigil", "  if !good {\n    return Observation { next: Observer { state: o.state, good_streak: 0 }", "  if false {\n    return Observation { next: Observer { state: o.state, good_streak: 0 }", "回復の連続は途切れたら数え直す（ヒステリシス）"),
+    ("hourglass/observe.sigil", "let z = days + 719468;", "let z = days + 719467;", "暦の換算（1970-01-01 起点）"),
+    ("hourglass/observe.sigil", "out.extend(&pad(v % 1000000000, 9));", "out.extend(&pad(v % 1000000000, 8));", "ゲージの値は秒の小数 9 桁"),
+    ("hourglass/observe.sigil", "  if o.state != 3 {\n    line = log_line(&ts, \"ERROR\", reason, msg, None, None);", "  if true {\n    line = log_line(&ts, \"ERROR\", reason, msg, None, None);", "同じ ERROR の行を繰り返さない"),
+    ("hourglass/readiness.sigil", "  if !trusted(&b.observer) {\n    return Supply.NotAvailable(Unavailable.QualityUnknown);", "  if false {\n    return Supply.NotAvailable(Unavailable.QualityUnknown);", "観測器が信頼を取り消している間は供給しない"),
+    ("hourglass/readiness.sigil", "return Boot { started: true, clock: new_clock(), observer: observer_new() };", "return Boot { started: true, clock: b.clock.clone(), observer: observer_new() };", "再起動後は改めて同期を確認する（以前の同期を引き継がない）"),
+    ("hourglass/nts.sigil", "      if pos + flen != n {", "      if false {", "P2-2: Authenticator の後ろの拡張を拒否する"),
+    ("hourglass/ntsclient.sigil", "        if answers_pending(&wire, &pend) {", "        if true {", "P2-1: 認証子不正は対応する応答のときだけ NTS-KE を再実行する"),
+    ("hourglass/ntsclient.sigil", "if code == \"RATE\" {", "if code == \"RAT3\" {", "P2-6: 認証済みの RATE は間隔を 2 倍にする"),
+    ("hourglass/ntsclient.sigil", "if code == \"DENY\" || code == \"RSTR\" {", "if code == \"DENY\" {", "P2-6: 認証済みの RSTR も無効にする"),
+    ("hourglass/ntsclient.sigil", "  if c.disabled {\n    return Err(NtsClientError.Disabled);", "  if false {\n    return Err(NtsClientError.Disabled);", "P2-6: 無効にした時刻源へは要求を作らない"),
+    ("hourglass/ntsclient.sigil", "with_interval(&next_c, 64, next_c.disabled)", "with_interval(&next_c, next_c.interval_s, next_c.disabled)", "P2-6: 有効な測定で間隔が 64 に戻る"),
 ]
 
 
@@ -109,7 +135,13 @@ def main():
                 sys.exit("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (f, a))
             open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
             base = os.path.basename(f)
-            if base in STAGE3:
+            if base in STAGE4:
+                test = "hourtest/hosttest.sigil"
+                out = run_test(sigil, work, test, False)
+            elif why.startswith("P2-"):
+                test = "hourtest/ntsfixtest.sigil"
+                out = run_test(sigil, work, test, can_native)
+            elif base in STAGE3:
                 test = "hourtest/ntstest.sigil"
                 out = run_test(sigil, work, test, can_native)
             elif base in STAGE2 or "量子化" in why:

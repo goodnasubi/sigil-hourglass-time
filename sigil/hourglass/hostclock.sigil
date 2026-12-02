@@ -1,0 +1,197 @@
+// ホスト時計の補正の方針と境界（ADR 0074 決定 2・5・6 の第 4 段）。入出力を持たない純粋な部品。
+// OS の時計を実際に動かす（adjtimex・clock_settime）のは、`CAP_SYS_TIME` 相当の権限を持つ別の補正主体だけで、この部品はその判断だけを表す。
+//   - 既定は補正しない（補正の有効は設定で明示。ADR 0074 補足の判定 host_clock = no_adjust_by_default）。
+//   - 待ち受けのプロセス（Listener）には、補正の権限を与えない。補正の計画は常に拒否する。
+//   - step（一度に時計を飛ばす）は、サービスを稼働可能とする前（PreService）の初期補正だけに許す。
+//   - 稼働中（InService）は slew（速さの調整）だけ。許容を超えるずれは、step せず、未同期にして再取得の運用手順へ移す（Reacquire）。
+//   - 壁時計は後退させない: slew の速さは -500 ppm 以上なので、壁時計の進みは常に正。稼働中の後退（step）はそもそも計画に出ない。
+
+module hourglass.hostclock
+  targets server
+  trust none
+
+pub enum Authority {
+  // 待ち受けのプロセス。時計を変える権限を持たない。
+  Listener,
+  // 補正主体。補正に必要な権限を持つ。
+  Corrector,
+}
+
+pub enum Phase {
+  // サービスを稼働可能とする前。
+  PreService,
+  // 稼働中。
+  InService,
+}
+
+pub struct Policy {
+  enabled: Bool,
+  // これ以上ずれていたら、稼働前は step、稼働中は未同期（ナノ秒）。
+  step_threshold_ns: Int,
+  // slew の速さの上限（10 億分の 1）。
+  max_slew_ppb: Int,
+  // ずれを slew で解消する目標の長さ（ナノ秒）。
+  slew_window_ns: Int,
+}
+
+// 初版の方針: 補正しない。しきい値 128 ms・slew 上限 500 ppm・目標 64 秒（chrony・ntpd の既定に倣った初版の値。typesafe-ai の判定のない値）。
+pub fn default_policy() -> Policy
+  intent "既定の方針（補正しない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Policy { enabled: false, step_threshold_ns: 128000000, max_slew_ppb: 500000, slew_window_ns: 64000000000 };
+}
+
+pub fn enabled_policy() -> Policy
+  intent "補正を有効にした方針（設定で明示したとき）"
+  requires none
+  ensures none
+  effects none
+{
+  return Policy { enabled: true, step_threshold_ns: 128000000, max_slew_ppb: 500000, slew_window_ns: 64000000000 };
+}
+
+pub fn policy_ok(p: &Policy) -> Bool
+  intent "方針の値の検査（slew の速さは 0 以上 500 ppm 以下、しきい値と目標の長さは正）"
+  requires none
+  ensures none
+  effects none
+{
+  return p.step_threshold_ns > 0 && p.slew_window_ns > 0 && p.max_slew_ppb >= 0 && p.max_slew_ppb <= 500000;
+}
+
+pub enum Plan {
+  // 補正しない（誤差の見積もりだけ）。
+  Estimate,
+  // 時計に加える量（ナノ秒。符号付き）。稼働前だけ。
+  Step(Int),
+  // 速さの調整（10 億分の 1。正は速くする）。
+  Slew(Int),
+  // 権限がないため拒否。
+  Denied,
+  // 稼働中に step が要るほどずれた。補正せず、未同期にして再取得の運用手順へ移る。
+  Reacquire,
+}
+
+pub fn plan_code(p: &Plan) -> Int
+  intent "計画の番号（0 見積もりだけ・1 step・2 slew・3 拒否・4 再取得）"
+  requires none
+  ensures 0 <= result && result <= 4
+  effects none
+{
+  return match p {
+    Plan.Estimate => 0,
+    Plan.Step(d) => 1,
+    Plan.Slew(r) => 2,
+    Plan.Denied => 3,
+    Plan.Reacquire => 4,
+  };
+}
+
+fn abs(v: Int) -> Int
+  intent "絶対値"
+  requires none
+  ensures none
+  effects none
+{
+  if v < 0 {
+    return 0 - v;
+  }
+  return v;
+}
+
+// 補正の計画。offset_ns は測定したオフセット（ローカル − 基準。ローカルが先なら正）。補正量は、ローカルを -offset だけ動かす。
+pub fn plan(p: &Policy, a: &Authority, ph: &Phase, offset_ns: Int) -> Plan
+  intent "補正の計画を立てる（既定は見積もりだけ・待ち受けは拒否・step は稼働前だけ・稼働中は slew か再取得）"
+  requires none
+  ensures none
+  effects none
+{
+  if !p.enabled || offset_ns == 0 {
+    return Plan.Estimate;
+  }
+  match a {
+    Authority.Listener => {
+      return Plan.Denied;
+    }
+    Authority.Corrector => {}
+  }
+  let big = abs(offset_ns) >= p.step_threshold_ns;
+  match ph {
+    Phase.PreService => {
+      if big {
+        return Plan.Step(0 - offset_ns);
+      }
+    }
+    Phase.InService => {
+      if big {
+        return Plan.Reacquire;
+      }
+    }
+  }
+  return Plan.Slew(slew_rate(&p, offset_ns));
+}
+
+// ずれを目標の長さで解消する速さ（符号は補正の向き: ローカルが先なら遅くする）。上限で打ち切る。
+pub fn slew_rate(p: &Policy, offset_ns: Int) -> Int
+  intent "slew の速さ（10 億分の 1）。上限 max_slew_ppb で打ち切る"
+  requires none
+  ensures none
+  effects none
+{
+  let want = (0 - offset_ns) * 1000000000 / p.slew_window_ns;
+  if want > p.max_slew_ppb {
+    return p.max_slew_ppb;
+  }
+  if want < 0 - p.max_slew_ppb {
+    return 0 - p.max_slew_ppb;
+  }
+  return want;
+}
+
+// slew 中に、単調時計で elapsed_ns 進む間の壁時計の進み（ナノ秒）。速さの下限が -500 ppm なので常に正（後退しない）。
+pub fn slew_advance(elapsed_ns: Int, ppb: Int) -> Int
+  intent "slew 中の壁時計の進み（elapsed × (1 + ppb / 10^9)）"
+  requires none
+  ensures none
+  effects none
+{
+  return elapsed_ns + elapsed_ns / 1000000000 * ppb + elapsed_ns % 1000000000 * ppb / 1000000000;
+}
+
+// 壁時計の不連続: 単調時計の経過と壁時計の経過の差が tolerance_ns を超える（外部変更・サスペンドなど）。壁時計が秒単位なら tolerance は 1 秒以上にする。
+pub fn discontinuity(prev_wall_ns: Int, wall_ns: Int, prev_mono_ns: Int, mono_ns: Int, tolerance_ns: Int) -> Bool
+  intent "壁時計が単調時計の経過と合わなくなったか（不連続）"
+  requires none
+  ensures none
+  effects none
+{
+  if mono_ns < prev_mono_ns {
+    return true;
+  }
+  return abs(wall_ns - prev_wall_ns - (mono_ns - prev_mono_ns)) > tolerance_ns;
+}
+
+// 壁時計と単調時計の間隔から見積もる、ホスト時計の速さのずれ（10 億分の 1。壁時計が速いなら正）。
+pub fn drift_ppb(wall_dt_ns: Int, mono_dt_ns: Int) -> Int
+  intent "壁時計と単調時計の経過の差から、速さのずれ（ppb）を求める"
+  requires 0 < mono_dt_ns
+  ensures none
+  effects none
+{
+  return (wall_dt_ns - mono_dt_ns) * 1000000000 / mono_dt_ns;
+}
+
+// 発振器の誤差の上限の仮定（ppb）が、観測したずれと壁時計の分解能を含めて成り立つか。
+// 壁時計の分解能（秒単位なら 10^9 ns）が観測の不確かさになるので、不確かさ = resolution / mono_dt（ppb に換算）を足して保守的に判定する。
+pub fn oscillator_assumption_holds(assumed_ppb: Int, drift: Int, resolution_ns: Int, mono_dt_ns: Int) -> Bool
+  intent "発振器の誤差の仮定が、観測と分解能を含めて成り立つか"
+  requires 0 < mono_dt_ns
+  ensures none
+  effects none
+{
+  let uncertainty = (resolution_ns * 1000000000 + mono_dt_ns - 1) / mono_dt_ns;
+  return abs(drift) + uncertainty <= assumed_ppb;
+}

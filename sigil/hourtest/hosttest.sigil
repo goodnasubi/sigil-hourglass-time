@@ -1,0 +1,661 @@
+// 第 4 段（ホスト時計と観測）の試験。注入時計の下で、補正の方針・Argus 形式の観測・起動と時刻準備完了の分離・期限両端と fail-closed を確かめる。
+// `run` は 0 か、最初に落ちた番号（グループ × 100 + 項目）を返す。グループ: 1 補正の方針と権限・2 暦と数の書式・3 観測のしきい値とヒステリシス・
+// 4 ログとゲージの形・5 起動と時刻準備完了・6 同期喪失と回復・7 期限両端と fail-closed。
+
+module hourtest.hosttest
+  targets server
+  trust none
+
+use hourglass.hostclock.Authority;
+use hourglass.hostclock.Phase;
+use hourglass.hostclock.default_policy;
+use hourglass.hostclock.discontinuity;
+use hourglass.hostclock.drift_ppb;
+use hourglass.hostclock.enabled_policy;
+use hourglass.hostclock.oscillator_assumption_holds;
+use hourglass.hostclock.plan;
+use hourglass.hostclock.plan_code;
+use hourglass.hostclock.policy_ok;
+use hourglass.hostclock.slew_advance;
+use hourglass.hostclock.slew_rate;
+use hourglass.observe.Obs;
+use hourglass.observe.Observation;
+use hourglass.observe.Observer;
+use hourglass.observe.gauge_lines;
+use hourglass.observe.observe;
+use hourglass.observe.observer_new;
+use hourglass.observe.rfc3339;
+use hourglass.observe.seconds_text;
+use hourglass.observe.trusted;
+use hourglass.readiness.boot_new;
+use hourglass.readiness.gated_supply;
+use hourglass.readiness.not_ready_reason;
+use hourglass.readiness.on_lost;
+use hourglass.readiness.on_measurement;
+use hourglass.readiness.on_revoked;
+use hourglass.readiness.process_state;
+use hourglass.readiness.start;
+use hourglass.supply.Supply;
+use hourglass.supply.cert_valid;
+use hourglass.supply.supply;
+use hourglass.supply.token_valid;
+
+fn ms() -> Int
+  intent "1 ミリ秒（ナノ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1000000;
+}
+
+fn sec() -> Int
+  intent "1 秒（ナノ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1000000000;
+}
+
+fn t0() -> Int
+  intent "基準の UTC（ナノ秒。2023-11-14T22:13:20Z）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1700000000000000000;
+}
+
+pub fn group1() -> Int
+  intent "補正の方針: 既定は補正しない・待ち受けは拒否・step は稼働前だけ・稼働中は slew か再取得・壁時計は後退しない"
+  requires none
+  ensures none
+  effects none
+{
+  if !policy_ok(&default_policy()) || !policy_ok(&enabled_policy()) {
+    return 101;
+  }
+  // 既定（補正しない）は、権限があっても稼働前でも見積もりだけ。
+  if plan_code(&plan(&default_policy(), &Authority.Corrector, &Phase.PreService, 500 * ms())) != 0 {
+    return 102;
+  }
+  // 待ち受け（Listener）には、補正を計画しない（拒否）。
+  if plan_code(&plan(&enabled_policy(), &Authority.Listener, &Phase.PreService, 500 * ms())) != 3 || plan_code(&plan(&enabled_policy(), &Authority.Listener, &Phase.InService, 10 * ms())) != 3 {
+    return 103;
+  }
+  // 稼働前の大きなずれ（128 ms 以上）は step。ローカルが先（正）なら、時計を戻す量（負）になる。
+  match plan(&enabled_policy(), &Authority.Corrector, &Phase.PreService, 500 * ms()) {
+    Plan.Step(d) => {
+      if d != 0 - 500 * ms() {
+        return 104;
+      }
+    }
+    _ => {
+      return 105;
+    }
+  }
+  // 境界: 127.999999 ms は slew、128 ms は step。
+  if plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.PreService, 128 * ms() - 1)) != 2 || plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.PreService, 128 * ms())) != 1 {
+    return 106;
+  }
+  // 稼働中は step しない: 小さなずれは slew、大きなずれは再取得。
+  if plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.InService, 50 * ms())) != 2 {
+    return 107;
+  }
+  if plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.InService, 128 * ms())) != 4 || plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.InService, 0 - 128 * ms())) != 4 {
+    return 108;
+  }
+  // ずれがなければ見積もりだけ。
+  if plan_code(&plan(&enabled_policy(), &Authority.Corrector, &Phase.InService, 0)) != 0 {
+    return 109;
+  }
+  return 0;
+}
+
+pub fn group1b() -> Int
+  intent "slew の速さの上限（±500 ppm）と、壁時計が後退しないこと、不連続の検知、発振器の誤差の仮定"
+  requires none
+  ensures none
+  effects none
+{
+  let p = enabled_policy();
+  // 100 ms ずれ（ローカルが先）を 64 秒で解消する速さは約 -1.56e6 ppb だが、上限 500 ppm で打ち切る。
+  if slew_rate(&p, 100 * ms()) != 0 - 500000 || slew_rate(&p, 0 - 100 * ms()) != 500000 {
+    return 111;
+  }
+  // 小さなずれは打ち切らない: 1 ms（ローカルが先）は 64 秒で解消 → -15625 ppb。
+  if slew_rate(&p, ms()) != 0 - 15625 {
+    return 112;
+  }
+  // slew 中の壁時計の進みは常に正（下限の速さでも後退しない）。
+  if slew_advance(sec(), 0 - 500000) != 999500000 || slew_advance(sec(), 500000) != 1000500000 {
+    return 113;
+  }
+  if slew_advance(1, 0 - 500000) < 0 || slew_advance(0, 0 - 500000) != 0 || slew_advance(3 * sec() + 7, 0 - 500000) <= 0 {
+    return 114;
+  }
+  // 不連続: 壁時計が単調時計の経過と 1 秒を超えて合わなければ不連続。単調時計の後退も不連続。
+  if discontinuity(t0(), t0() + 10 * sec(), 100 * sec(), 110 * sec(), sec()) {
+    return 115;
+  }
+  if !discontinuity(t0(), t0() + 12 * sec() + 1, 100 * sec(), 110 * sec(), 2 * sec()) {
+    return 116;
+  }
+  // 境界: 差がちょうど許容（2 秒）なら不連続ではない。
+  if discontinuity(t0(), t0() + 12 * sec(), 100 * sec(), 110 * sec(), 2 * sec()) {
+    return 123;
+  }
+  if !discontinuity(t0(), t0() + 10 * sec(), 100 * sec(), 99 * sec(), 100 * sec()) {
+    return 117;
+  }
+  if !discontinuity(t0(), t0() - 30 * sec(), 100 * sec(), 110 * sec(), sec()) {
+    return 118;
+  }
+  // 発振器: 6000 秒で壁時計が 0.1 秒進んだなら、ずれは 16666 ppb（約 17 ppm）。壁時計の分解能 1 秒の不確かさ（約 167 ppm）を足しても、500 ppm の仮定の内側。
+  let d = drift_ppb(6000 * sec() + 100 * ms(), 6000 * sec());
+  if d != 16666 {
+    return 119;
+  }
+  if !oscillator_assumption_holds(500000, d, sec(), 6000 * sec()) {
+    return 120;
+  }
+  // 仮定を超えるずれ（6000 秒で 3 秒＝ 500 ppm）は、不確かさを足すと仮定 500 ppm を満たさない。分解能が粗く間隔が短い（600 秒・1 秒）と、そもそも仮定を確かめられない。
+  if oscillator_assumption_holds(500000, drift_ppb(6003 * sec(), 6000 * sec()), sec(), 6000 * sec()) {
+    return 121;
+  }
+  if oscillator_assumption_holds(500000, 0, sec(), 600 * sec()) {
+    return 122;
+  }
+  return 0;
+}
+
+pub fn group2() -> Int
+  intent "暦と数の書式（RFC 3339 のミリ秒・秒の小数）"
+  requires none
+  ensures none
+  effects none
+{
+  if rfc3339(0) != "1970-01-01T00:00:00.000Z" {
+    return 201;
+  }
+  if rfc3339(t0()) != "2023-11-14T22:13:20.000Z" {
+    return 202;
+  }
+  // うるう日と、2000 年（400 の倍数）のうるう日。
+  if rfc3339(1709164800 * sec()) != "2024-02-29T00:00:00.000Z" || rfc3339(951782400 * sec()) != "2000-02-29T00:00:00.000Z" {
+    return 203;
+  }
+  // ミリ秒（切り捨て）。
+  if rfc3339(t0() + 123999999) != "2023-11-14T22:13:20.123Z" || rfc3339(t0() + 999999999) != "2023-11-14T22:13:20.999Z" {
+    return 204;
+  }
+  if rfc3339(4102444799 * sec()) != "2099-12-31T23:59:59.000Z" {
+    return 205;
+  }
+  if seconds_text(0) != "0.000000000" || seconds_text(1500000000) != "1.500000000" || seconds_text(0 - 1500000000) != "-1.500000000" || seconds_text(0 - 1) != "-0.000000001" || seconds_text(123456789) != "0.123456789" {
+    return 206;
+  }
+  return 0;
+}
+
+// 観測を n 回続ける（同じオフセットと誤差上限）。最後の観測と、途中で出たログの数を返す。
+fn repeat(o: &Observer, offset: Int, bound: Int, n: Int) -> (Observer, Int, Observation)
+  intent "同じ測定を n 回観測し、出たログの行数と最後の観測を返す"
+  requires 1 <= n
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let mut cur = o.clone();
+  let mut logs = 0;
+  let mut last = observe(&cur, &Obs.Measured(offset, bound), &ts);
+  cur = last.next.clone();
+  if last.log != "" {
+    logs = logs + 1;
+  }
+  let mut i = 1;
+  while i < n {
+    last = observe(&cur, &Obs.Measured(offset, bound), &ts);
+    cur = last.next.clone();
+    if last.log != "" {
+      logs = logs + 1;
+    }
+    i = i + 1;
+  }
+  return (cur, logs, last);
+}
+
+fn line_at(g: &List<String>, i: Int) -> String
+  intent "行 i（なければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match g.get(i) {
+    Some(v) => v.clone(),
+    None => "",
+  };
+}
+
+fn has(hay: &String, needle: &String) -> Bool
+  intent "文字列に部分列が含まれるか（バイト列で探す）"
+  requires none
+  ensures none
+  effects none
+{
+  let h = hay.as_bytes();
+  let n = needle.as_bytes();
+  let mut i = 0;
+  while i + n.byte_len() <= h.byte_len() {
+    let mut j = 0;
+    while j < n.byte_len() && h.get(i + j).unwrap_or(0) == n.get(j).unwrap_or(1) {
+      j = j + 1;
+    }
+    if j == n.byte_len() {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn level_of(line: &String) -> String
+  intent "ログ 1 行の水準（INFO・WARN・ERROR。ないときは空）"
+  requires none
+  ensures none
+  effects none
+{
+  if has(&line, &"\"level\":\"WARN\"") {
+    return "WARN";
+  }
+  if has(&line, &"\"level\":\"ERROR\"") {
+    return "ERROR";
+  }
+  if has(&line, &"\"level\":\"INFO\"") {
+    return "INFO";
+  }
+  return "";
+}
+
+pub fn group3() -> Int
+  intent "観測のしきい値（WARN 100 ms・ERROR 500 ms 超・回復 3 回連続で 80 ms 未満かつ 400 ms 以下）とヒステリシス"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  // 初回の有効な測定: INFO（同期を確認）。供給を許す。
+  let a = observe(&observer_new(), &Obs.Measured(10 * ms(), 50 * ms()), &ts);
+  if level_of(&a.log) != "INFO" || !a.trusted || !trusted(&a.next) {
+    return 301;
+  }
+  // 99.999999 ms は WARN にしない。100 ms ちょうどで WARN（符号を問わない）。
+  let b = observe(&a.next, &Obs.Measured(100 * ms() - 1, 50 * ms()), &ts);
+  if b.log != "" {
+    return 302;
+  }
+  let c = observe(&a.next, &Obs.Measured(100 * ms(), 50 * ms()), &ts);
+  let c2 = observe(&a.next, &Obs.Measured(0 - 100 * ms(), 50 * ms()), &ts);
+  if level_of(&c.log) != "WARN" || level_of(&c2.log) != "WARN" || !c.trusted {
+    return 303;
+  }
+  // WARN の間は繰り返さない（状態遷移だけ記録する）。
+  let c3 = observe(&c.next, &Obs.Measured(150 * ms(), 50 * ms()), &ts);
+  if c3.log != "" {
+    return 304;
+  }
+  // 誤差上限 500 ms ちょうどは ERROR にしない。500 ms + 1 ns で ERROR（供給しない）。
+  let d = observe(&a.next, &Obs.Measured(0, 500 * ms()), &ts);
+  let e = observe(&a.next, &Obs.Measured(0, 500 * ms() + 1), &ts);
+  if d.log != "" || !d.trusted || level_of(&e.log) != "ERROR" || e.trusted || trusted(&e.next) {
+    return 305;
+  }
+  // ERROR からの回復: 2 回では回復しない・3 回目で INFO。80 ms 以上・誤差上限 400 ms 超の測定は連続を数え直す。
+  let (r2, logs2, last2) = repeat(&e.next, 10 * ms(), 100 * ms(), 2);
+  if logs2 != 0 || last2.trusted {
+    return 306;
+  }
+  let (r3, logs3, last3) = repeat(&e.next, 10 * ms(), 100 * ms(), 3);
+  if logs3 != 1 || level_of(&last3.log) != "INFO" || !last3.trusted || !trusted(&r3) {
+    return 307;
+  }
+  // 連続が途切れたら数え直す: 良い 2 回 → 悪い 1 回（誤差上限 401 ms）→ 良い 2 回では回復しない。
+  let (s1, l1, x1) = repeat(&e.next, 10 * ms(), 100 * ms(), 2);
+  let (s2, l2, x2) = repeat(&s1, 10 * ms(), 401 * ms(), 1);
+  let (s3, l3, x3) = repeat(&s2, 10 * ms(), 100 * ms(), 2);
+  if l1 + l2 + l3 != 0 || x3.trusted {
+    return 308;
+  }
+  // 回復の境界: 79.999999 ms・400 ms は良い。80 ms は良くない（連続が数え直しになる）。
+  let (g, lg, xg) = repeat(&e.next, 80 * ms() - 1, 400 * ms(), 3);
+  if lg != 1 {
+    return 309;
+  }
+  let (h, lh, xh) = repeat(&e.next, 80 * ms(), 100 * ms(), 3);
+  if lh != 0 || trusted(&h) {
+    return 310;
+  }
+  // WARN からの回復も 3 回連続（WARN の間は供給を止めない）。
+  let (w3, lw, xw) = repeat(&c.next, 10 * ms(), 100 * ms(), 3);
+  if lw != 1 || level_of(&xw.log) != "INFO" {
+    return 311;
+  }
+  return 0;
+}
+
+pub fn group4() -> Int
+  intent "ログ 1 行とゲージの形（Argus 形式・不明な値をゼロにしない・秘密や未検証入力を含まない）"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let w = observe(&observer_new(), &Obs.Measured(150 * ms(), 20 * ms()), &ts);
+  // 初回の WARN 相当（100 ms 以上）は、まず INFO ではなく WARN の行（未観測からの初回は同期の確認より警告を優先）。
+  // 期待する行の全文（ts・component・level・fields・msg の順）。
+  let want = "{\"ts\":\"2023-11-14T22:13:20.000Z\",\"component\":\"hourglass-time\",\"level\":\"WARN\",\"fields\":{\"reason\":\"offset_large\",\"offset_ns\":150000000,\"error_bound_ns\":20000000},\"msg\":\"オフセットが 100 ms 以上になった\"}";
+  if w.log != want {
+    return 401;
+  }
+  // ゲージ: 3 行。値は秒の小数。
+  let g = gauge_lines(&w, &ts);
+  if g.len() != 3 {
+    return 402;
+  }
+  if line_at(&g, 0) != "{\"ts\":\"2023-11-14T22:13:20.000Z\",\"component\":\"hourglass-time\",\"name\":\"hourglass_time_clock_offset_seconds\",\"type\":\"gauge\",\"value\":0.150000000,\"labels\":{}}" {
+    return 403;
+  }
+  if !has(&line_at(&g, 1), &"\"name\":\"hourglass_time_clock_error_bound_seconds\"") || !has(&line_at(&g, 1), &"\"value\":0.020000000") {
+    return 404;
+  }
+  if !has(&line_at(&g, 2), &"\"name\":\"hourglass_time_clock_trusted\"") || !has(&line_at(&g, 2), &"\"value\":1,") {
+    return 405;
+  }
+  // 品質不明・信頼喪失: ERROR の行・オフセットと誤差上限のゲージは出さない（ゼロにしない）・trusted は 0。
+  let u = observe(&w.next, &Obs.Unknown, &ts);
+  let gu = gauge_lines(&u, &ts);
+  if level_of(&u.log) != "ERROR" || gu.len() != 1 || !has(&line_at(&gu, 0), &"\"value\":0,") {
+    return 406;
+  }
+  let rv = observe(&w.next, &Obs.Revoked, &ts);
+  if level_of(&rv.log) != "ERROR" || !has(&rv.log, &"\"reason\":\"trust_revoked\"") || rv.offset_ns.is_some() || rv.bound_ns.is_some() || rv.trusted {
+    return 407;
+  }
+  // 既に ERROR のときは、同じ行を繰り返さない。
+  let rv2 = observe(&rv.next, &Obs.Revoked, &ts);
+  if rv2.log != "" {
+    return 408;
+  }
+  // 負の誤差上限は不明として扱う（ゼロとして出さない）。
+  let bad = observe(&w.next, &Obs.Measured(0, 0 - 1), &ts);
+  if level_of(&bad.log) != "ERROR" || bad.bound_ns.is_some() {
+    return 409;
+  }
+  // 行は 1 行（改行を含まない）。
+  if has(&w.log, &"\n") || has(&u.log, &"\n") {
+    return 410;
+  }
+  return 0;
+}
+
+fn utc_at(mono: Int) -> Int
+  intent "単調時計 mono（ナノ秒）の時点の推定 UTC（試験用の対応: t0 = mono 100 秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return t0() + (mono - 100 * sec());
+}
+
+pub fn group5() -> Int
+  intent "起動と時刻準備完了の分離（再起動後は改めて同期を確認するまで供給しない）"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let m0 = 100 * sec();
+  let b0 = boot_new();
+  if process_state(&b0, m0, 0) != 0 || not_ready_reason(&b0, m0, 0) != 1 {
+    return 501;
+  }
+  // 起動済みでも、測定がなければ時刻は未準備（1）。
+  let b1 = start(&b0);
+  if process_state(&b1, m0, 0) != 1 || not_ready_reason(&b1, m0, 0) != 13 {
+    return 502;
+  }
+  // 有効な測定で準備完了（2）。
+  let (b2, o2) = on_measurement(&b1, 5 * ms(), 30 * ms(), t0(), Some(500000), m0, &ts);
+  if process_state(&b2, m0, 0) != 2 || not_ready_reason(&b2, m0, 0) != 0 {
+    return 503;
+  }
+  match gated_supply(&b2, m0, 0) {
+    Supply.Available(iv) => {
+      if iv.bound_ns != 30 * ms() {
+        return 504;
+      }
+    }
+    Supply.NotAvailable(u) => {
+      return 505;
+    }
+  }
+  // 再起動: 以前の同期を引き継がない。起動済み・時刻は未準備に戻る。
+  let b3 = start(&b2);
+  if process_state(&b3, m0 + sec(), 0) != 1 {
+    return 506;
+  }
+  // 時計そのものも未同期に戻っている（観測器だけでなく、以前の同期の時計を引き継がない）。
+  match supply(&b3.clock, m0 + sec(), 0) {
+    Supply.Available(iv) => {
+      return 510;
+    }
+    Supply.NotAvailable(u) => {}
+  }
+  // 改めて測定を得るまで、供給しない。
+  match gated_supply(&b3, m0 + sec(), 0) {
+    Supply.Available(iv) => {
+      return 507;
+    }
+    Supply.NotAvailable(u) => {}
+  }
+  let (b4, o4) = on_measurement(&b3, 0, 30 * ms(), utc_at(m0 + 2 * sec()), Some(500000), m0 + 2 * sec(), &ts);
+  if process_state(&b4, m0 + 2 * sec(), 0) != 2 {
+    return 508;
+  }
+  // 信頼の取り消し: 時刻は未準備に。観測器が ERROR で、回復の 3 回連続まで供給しない。
+  let (b5, o5) = on_revoked(&b4, m0 + 3 * sec(), &ts);
+  if process_state(&b5, m0 + 3 * sec(), 0) != 1 || o5.trusted {
+    return 509;
+  }
+  return 0;
+}
+
+pub fn group6() -> Int
+  intent "同期喪失（ホールドオーバーで誤差上限が増える・15 分または 500 ms の早い方で止まる）と回復"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let m0 = 100 * sec();
+  let (b1, o1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), Some(100000), m0, &ts);
+  // 取得の途絶え: ホールドオーバー。発振器 100 ppm なら 1 秒で 100 µs 増える。
+  let b2 = on_lost(&b1, m0 + sec());
+  match gated_supply(&b2, m0 + 10 * sec(), 0) {
+    Supply.Available(iv) => {
+      if iv.bound_ns != 20 * ms() + 1000000 {
+        return 601;
+      }
+    }
+    Supply.NotAvailable(u) => {
+      return 602;
+    }
+  }
+  // 誤差上限の増加は経過に比例して増える（単調）。
+  let mut prev = 0;
+  let mut k = 1;
+  while k <= 5 {
+    match gated_supply(&b2, m0 + k * 60 * sec(), 0) {
+      Supply.Available(iv) => {
+        if iv.bound_ns <= prev {
+          return 603;
+        }
+        prev = iv.bound_ns;
+      }
+      Supply.NotAvailable(u) => {
+        return 604;
+      }
+    }
+    k = k + 1;
+  }
+  // 15 分（900 秒）を超えたら供給しない。ちょうど 900 秒は供給できる（500 ms 以内: 20 ms + 900 s × 100 ppm = 110 ms）。
+  match gated_supply(&b2, m0 + 900 * sec(), 0) {
+    Supply.Available(iv) => {}
+    Supply.NotAvailable(u) => {
+      return 605;
+    }
+  }
+  match gated_supply(&b2, m0 + 900 * sec() + 1, 0) {
+    Supply.Available(iv) => {
+      return 606;
+    }
+    Supply.NotAvailable(u) => {}
+  }
+  // 発振器の誤差が速い（500 ppm）と、誤差上限が 500 ms を超えるほうが先に止まる: 20 ms + t × 500 ppm > 500 ms → t > 960 s だが、15 分が先。
+  // 発振器 1000 ppm 相当の仮定（誤差が不明なら即時に未同期）は、osc を None にして確かめる。
+  let (c1, p1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), None, m0, &ts);
+  let c2 = on_lost(&c1, m0 + sec());
+  if process_state(&c2, m0 + 2 * sec(), 0) != 1 {
+    return 607;
+  }
+  // 回復: 新しい有効な測定で、同期に戻る。
+  let (b3, o3) = on_measurement(&b2, 0, 20 * ms(), utc_at(m0 + 1000 * sec()), Some(100000), m0 + 1000 * sec(), &ts);
+  if process_state(&b3, m0 + 1000 * sec(), 0) != 2 {
+    return 608;
+  }
+  // 誤差上限 500 ms を超える測定は ERROR で供給しない（時計は同期でも観測器が止める）。
+  let (b4, o4) = on_measurement(&b3, 0, 600 * ms(), utc_at(m0 + 1001 * sec()), Some(100000), m0 + 1001 * sec(), &ts);
+  if process_state(&b4, m0 + 1001 * sec(), 0) != 1 || o4.trusted {
+    return 609;
+  }
+  return 0;
+}
+
+// 供給の結果を、トークンと証明書で使えるか（区間全体が収まるとき）。供給できなければ、どちらも使えない（fail-closed）。
+fn usable(s: &Supply, iat: Int, exp: Int, nb: Int, na: Int) -> Int
+  intent "供給を消費する利用側の判定（0 使えない・1 トークンだけ・2 証明書だけ・3 両方）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    Supply.Available(iv) => bool_int(token_valid(iat, exp, &iv)) + 2 * bool_int(cert_valid(nb, na, &iv)),
+    Supply.NotAvailable(u) => 0,
+  };
+}
+
+fn bool_int(b: Bool) -> Int
+  intent "真偽を 0 か 1 にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match b {
+    true => 1,
+    false => 0,
+  };
+}
+
+pub fn group7() -> Int
+  intent "期限両端（誤差付き区間の消費）・供給停止時の fail-closed・発行直後のトークンの短時間の拒否"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = rfc3339(t0());
+  let m0 = 100 * sec();
+  // t0 は 1700000000 秒ちょうど。誤差上限 400 ms → 区間 [1699999999.6, 1700000000.4] → 下端 1699999999・上端 1700000001。
+  let (b, o) = on_measurement(&start(&boot_new()), 0, 400 * ms(), t0(), Some(100000), m0, &ts);
+  let s = gated_supply(&b, m0, 0);
+  // トークン: iat <= 下端 かつ 上端 < exp。exp = 1700000002 は使える・1700000001 は使えない（上端が exp に達する）。
+  if usable(&s, 1699999999, 1700000002, 0, 4102444800) % 2 != 1 {
+    return 701;
+  }
+  if usable(&s, 1699999999, 1700000001, 0, 4102444800) % 2 != 0 {
+    return 702;
+  }
+  // 発行直後のトークン: iat = 1700000000 は、区間の下端（1699999999）より後なので、短時間（誤差の分）は拒否する。
+  if usable(&s, 1700000000, 1700000100, 0, 4102444800) % 2 != 0 {
+    return 703;
+  }
+  // 誤差が小さくなれば（下端が iat に追いつく）受理する: 誤差上限 0 の区間 [1700000000, 1700000000]。
+  let (b2, o2) = on_measurement(&b, 0, 0, t0(), Some(100000), m0 + sec(), &ts);
+  let s2 = gated_supply(&b2, m0 + sec(), 0);
+  if usable(&s2, 1700000000, 1700000100, 0, 4102444800) % 2 != 1 {
+    return 704;
+  }
+  // 証明書: notBefore <= 下端 かつ 上端 <= notAfter（両端を含む）。
+  if usable(&s, 0, 4102444800, 1699999999, 1700000001) / 2 != 1 {
+    return 705;
+  }
+  if usable(&s, 0, 4102444800, 1700000000, 1700000001) / 2 != 0 || usable(&s, 0, 4102444800, 1699999999, 1700000000) / 2 != 0 {
+    return 706;
+  }
+  // 供給が止まると、トークンも証明書も同時に使えない（fail-closed）。観測器の ERROR・起動前・未同期・誤差上限の超過のいずれでも。
+  let (r, ro) = on_revoked(&b, m0 + sec(), &ts);
+  let stopped = gated_supply(&r, m0 + sec(), 0);
+  if usable(&stopped, 0, 4102444800, 0, 4102444800) != 0 {
+    return 707;
+  }
+  let before = gated_supply(&boot_new(), m0, 0);
+  if usable(&before, 0, 4102444800, 0, 4102444800) != 0 {
+    return 708;
+  }
+  let lost = gated_supply(&on_lost(&b, m0 + sec()), m0 + 1000 * sec(), 0);
+  if usable(&lost, 0, 4102444800, 0, 4102444800) != 0 {
+    return 709;
+  }
+  // 供給できるときは、同じ区間でトークンと証明書の両方が使える。
+  if usable(&s, 1699999999, 1700000002, 1699999999, 1700000001) != 3 {
+    return 710;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "第 4 段の試験を実行する（0 か最初に落ちた番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g1b = group1b();
+  if g1b != 0 {
+    return g1b;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  let g3 = group3();
+  if g3 != 0 {
+    return g3;
+  }
+  let g4 = group4();
+  if g4 != 0 {
+    return g4;
+  }
+  let g5 = group5();
+  if g5 != 0 {
+    return g5;
+  }
+  let g6 = group6();
+  if g6 != 0 {
+    return g6;
+  }
+  return group7();
+}

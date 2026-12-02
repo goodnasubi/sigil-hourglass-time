@@ -37,11 +37,11 @@ jobs:
           path: sigil-src/target
           key: sigil-target-${{ runner.os }}-${{ steps.pin.outputs.sha }}
 
-      # 第 2 段の相互運用試験の相手（独立した実装のクライアント）。版を固定する。
-      - name: Install ntplib
-        run: python3 -m pip install ntplib==0.4.0
+      # 第 2・3 段の相互運用試験の相手（独立した実装）。版を固定する。
+      - name: Install interop test dependencies
+        run: python3 -m pip install ntplib==0.4.0 cryptography==50.0.2 pyOpenSSL==26.4.0
 
-      # scripts/check.sh が、固定先のコミットの検証・ビルド・整形・検査・固定ベクタの照合・第 1・2 段の試験（評価器とネイティブ）・相互運用試験・変異試験を行う。
+      # scripts/check.sh が、固定先のコミットの検証・ビルド・整形・検査・固定ベクタの照合・第 1〜3 段の試験（評価器とネイティブ）・相互運用試験・変異試験を行う。
       - name: scripts/check.sh
         env:
           SIGIL_SRC: ${{ github.workspace }}/sigil-src

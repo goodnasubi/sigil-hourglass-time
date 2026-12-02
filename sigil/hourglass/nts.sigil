@@ -1,0 +1,489 @@
+// RFC 8915 §5: NTPv4 の NTS 拡張フィールド（Unique Identifier / Cookie / Placeholder / Authenticator）の
+// 符号化・復号と AEAD_AES_SIV_CMAC_256 による認証（ADR 0074 決定 2・3）。
+
+module hourglass.nts
+  targets server
+  trust none
+
+use hourglass.aessiv.aes_siv_cmac_256_open;
+use hourglass.aessiv.aes_siv_cmac_256_seal;
+use hourglass.packet.NtpTime;
+use hourglass.packet.Packet;
+use hourglass.packet.decode_packet;
+use hourglass.packet.encode_packet;
+use hourglass.packet.kod_code;
+use hourglass.packet.max_packet;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+
+pub fn ext_unique_id() -> Int
+  intent "NTS Unique Identifier 拡張フィールド種別 (0x0104)"
+  requires none
+  ensures result == 260
+  effects none
+{
+  return 260;
+}
+
+pub fn ext_cookie() -> Int
+  intent "NTS Cookie 拡張フィールド種別 (0x0204)"
+  requires none
+  ensures result == 516
+  effects none
+{
+  return 516;
+}
+
+pub fn ext_cookie_placeholder() -> Int
+  intent "NTS Cookie Placeholder 拡張フィールド種別 (0x0304)"
+  requires none
+  ensures result == 772
+  effects none
+{
+  return 772;
+}
+
+pub fn ext_authenticator() -> Int
+  intent "NTS Authenticator and Encrypted Extensions 拡張フィールド種別 (0x0404)"
+  requires none
+  ensures result == 1028
+  effects none
+{
+  return 1028;
+}
+
+pub enum NtsPacketError {
+  BadBasePacket,
+  PlaintextDowngrade,
+  MissingUniqueId,
+  MissingCookie,
+  MissingAuthenticator,
+  BadExtensionFormat,
+  AuthFailed,
+  PacketTooLarge,
+}
+
+pub fn nts_packet_error_code(e: &NtsPacketError) -> Int
+  intent "NtsPacketError の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 8
+  effects none
+{
+  return match e {
+    NtsPacketError.BadBasePacket => 1,
+    NtsPacketError.PlaintextDowngrade => 2,
+    NtsPacketError.MissingUniqueId => 3,
+    NtsPacketError.MissingCookie => 4,
+    NtsPacketError.MissingAuthenticator => 5,
+    NtsPacketError.BadExtensionFormat => 6,
+    NtsPacketError.AuthFailed => 7,
+    NtsPacketError.PacketTooLarge => 8,
+  };
+}
+
+fn u16_be(b: &Bytes, p: Int) -> Int
+  intent "2 バイトビッグエンディアン"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 256 + b.get(p + 1).unwrap_or(0);
+}
+
+fn push_u16(out: &mut Bytes, v: Int) -> Int
+  intent "2 バイトビッグエンディアン追記"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+fn pad4_len(n: Int) -> Int
+  intent "4 バイト境界に切り上げた長さを返す"
+  requires 0 <= n
+  ensures result >= n && result % 4 == 0
+  effects none
+{
+  let rem = n % 4;
+  if rem == 0 {
+    return n;
+  }
+  return n + (4 - rem);
+}
+
+fn push_zeros(out: &mut Bytes, count: Int) -> Int
+  intent "ゼロバイトを count 個追記する"
+  requires 0 <= count
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < count {
+    out.push(0);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn encode_ext_raw(out: &mut Bytes, ftype: Int, body: &Bytes) -> Int
+  intent "NTP 拡張フィールド（種別 2B + 長さ 2B + 本体 + 4 バイト境界パディング）を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let padded_body = pad4_len(body.byte_len());
+  let mut total = 4 + padded_body;
+  let mut extra_pad = 0;
+  if total < 16 {
+    extra_pad = 16 - total;
+    total = 16;
+  }
+  push_u16(&mut out, ftype);
+  push_u16(&mut out, total);
+  out.extend(&body);
+  push_zeros(&mut out, padded_body - body.byte_len() + extra_pad);
+  return 0;
+}
+
+fn encode_inner_ext(out: &mut Bytes, ftype: Int, body: &Bytes) -> Int
+  intent "Authenticator 暗号化内部の拡張フィールド（4 バイト境界）を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let padded_body = pad4_len(body.byte_len());
+  let total = 4 + padded_body;
+  push_u16(&mut out, ftype);
+  push_u16(&mut out, total);
+  out.extend(&body);
+  push_zeros(&mut out, padded_body - body.byte_len());
+  return 0;
+}
+
+fn build_authenticator_ext(aad: &Bytes, key: &Secret, nonce16: &Bytes, plaintext: &Bytes) -> Result<Bytes, NtsPacketError>
+  intent "0x0404 NTS Authenticator 拡張フィールドを AEAD_AES_SIV_CMAC_256 で組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if nonce16.byte_len() < 16 || nonce16.byte_len() > 64 {
+    return Err(NtsPacketError.BadExtensionFormat);
+  }
+  let mut ads = List.new();
+  ads.push(aad.clone());
+  ads.push(nonce16.clone());
+  let ct = aes_siv_cmac_256_seal(&key, &ads, &plaintext).map_err(|e| NtsPacketError.AuthFailed)?;
+  let n_pad = pad4_len(nonce16.byte_len());
+  let c_pad = pad4_len(ct.byte_len());
+  let total = 4 + 4 + n_pad + c_pad;
+  let mut out = Bytes.with_capacity(total);
+  push_u16(&mut out, ext_authenticator());
+  push_u16(&mut out, total);
+  push_u16(&mut out, nonce16.byte_len());
+  push_u16(&mut out, ct.byte_len());
+  out.extend(&nonce16);
+  push_zeros(&mut out, n_pad - nonce16.byte_len());
+  out.extend(&ct);
+  push_zeros(&mut out, c_pad - ct.byte_len());
+  return Ok(out);
+}
+
+// ---- クライアント要求の組み立て ----
+
+pub fn build_nts_request(base_pkt: &Packet, unique_id: &Bytes, cookie: &Bytes, placeholder_count: Int, c2s: &Secret, nonce16: &Bytes) -> Result<Bytes, NtsPacketError>
+  intent "NTS 認証済みの NTPv4 mode 3 要求パケットを組み立てる（1,232 バイト上限を遵守）"
+  requires none
+  ensures none
+  effects none
+{
+  if unique_id.byte_len() < 32 || cookie.byte_len() == 0 || placeholder_count < 0 || placeholder_count > 7 {
+    return Err(NtsPacketError.BadExtensionFormat);
+  }
+  let hdr = encode_packet(&base_pkt).map_err(|e| NtsPacketError.BadBasePacket)?;
+  if hdr.byte_len() != 48 {
+    return Err(NtsPacketError.BadBasePacket);
+  }
+  let mut aad = Bytes.new();
+  aad.extend(&hdr);
+  encode_ext_raw(&mut aad, ext_unique_id(), &unique_id);
+  encode_ext_raw(&mut aad, ext_cookie(), &cookie);
+  let ph_len = cookie.byte_len();
+  let mut ph_body = Bytes.with_capacity(ph_len);
+  push_zeros(&mut ph_body, ph_len);
+  let mut i = 0;
+  while i < placeholder_count {
+    // 1,232 バイトを超えない範囲に収める（Authenticator は平文空で 40 バイト）
+    let next_est = aad.byte_len() + 4 + pad4_len(ph_len) + 40;
+    if next_est <= max_packet() {
+      encode_ext_raw(&mut aad, ext_cookie_placeholder(), &ph_body);
+    }
+    i = i + 1;
+  }
+  let auth_ext = build_authenticator_ext(&aad, &c2s, &nonce16, &Bytes.new())?;
+  let mut wire = Bytes.with_capacity(aad.byte_len() + auth_ext.byte_len());
+  wire.extend(&aad);
+  wire.extend(&auth_ext);
+  if wire.byte_len() > max_packet() {
+    return Err(NtsPacketError.PacketTooLarge);
+  }
+  return Ok(wire);
+}
+
+// ---- 拡張フィールド走査 ----
+
+struct ScannedNts {
+  base_pkt: Packet,
+  unique_id: Option<Bytes>,
+  cookie: Option<Bytes>,
+  placeholder_count: Int,
+  auth_pos: Int,
+  auth_len: Int,
+}
+
+fn scan_nts_packet(wire: &Bytes) -> Result<ScannedNts, NtsPacketError>
+  intent "NTPv4 パケットの 48 バイトヘッダと NTS 拡張フィールドの位置を走査する"
+  requires none
+  ensures none
+  effects none
+{
+  let n = wire.byte_len();
+  if n < 48 || n > max_packet() || n % 4 != 0 {
+    return Err(NtsPacketError.BadBasePacket);
+  }
+  let hdr_bytes = wire.slice(0, 48).map_err(|e| NtsPacketError.BadBasePacket)?;
+  let base_pkt = decode_packet(&hdr_bytes).map_err(|e| NtsPacketError.BadBasePacket)?;
+  if n == 48 {
+    return Err(NtsPacketError.PlaintextDowngrade);
+  }
+  let mut pos = 48;
+  let mut unique_id = None;
+  let mut cookie = None;
+  let mut ph_count = 0;
+  let mut auth_pos = 0 - 1;
+  let mut auth_len = 0;
+  while pos < n {
+    let rem = n - pos;
+    if rem < 16 {
+      return Err(NtsPacketError.BadExtensionFormat);
+    }
+    let ftype = u16_be(&wire, pos);
+    let flen = u16_be(&wire, pos + 2);
+    if flen < 16 || flen % 4 != 0 || flen > rem {
+      return Err(NtsPacketError.BadExtensionFormat);
+    }
+    if ftype == ext_unique_id() {
+      let b = wire.slice(pos + 4, pos + flen).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+      unique_id = Some(b);
+    } else if ftype == ext_cookie() {
+      let b = wire.slice(pos + 4, pos + flen).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+      cookie = Some(b);
+    } else if ftype == ext_cookie_placeholder() {
+      ph_count = ph_count + 1;
+    } else if ftype == ext_authenticator() {
+      if auth_pos >= 0 {
+        return Err(NtsPacketError.BadExtensionFormat);
+      }
+      auth_pos = pos;
+      auth_len = flen;
+    }
+    pos = pos + flen;
+  }
+  return Ok(ScannedNts { base_pkt: base_pkt, unique_id: unique_id, cookie: cookie, placeholder_count: ph_count, auth_pos: auth_pos, auth_len: auth_len });
+}
+
+fn verify_authenticator(wire: &Bytes, auth_pos: Int, auth_len: Int, key: &Secret) -> Result<Bytes, NtsPacketError>
+  intent "0x0404 Authenticator を復号・検証し、暗号化されていた拡張フィールドの平文を返す"
+  requires 48 <= auth_pos && auth_len >= 16 && auth_pos + auth_len <= wire.byte_len()
+  ensures none
+  effects none
+{
+  if auth_len < 8 {
+    return Err(NtsPacketError.BadExtensionFormat);
+  }
+  let nonce_len = u16_be(&wire, auth_pos + 4);
+  let ct_len = u16_be(&wire, auth_pos + 6);
+  let n_pad = pad4_len(nonce_len);
+  let c_pad = pad4_len(ct_len);
+  if nonce_len < 16 || ct_len < 16 || 8 + n_pad + c_pad > auth_len {
+    return Err(NtsPacketError.BadExtensionFormat);
+  }
+  let aad = wire.slice(0, auth_pos).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+  let nonce = wire.slice(auth_pos + 8, auth_pos + 8 + nonce_len).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+  let ct_start = auth_pos + 8 + n_pad;
+  let ct = wire.slice(ct_start, ct_start + ct_len).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+  let mut ads = List.new();
+  ads.push(aad);
+  ads.push(nonce);
+  return aes_siv_cmac_256_open(&key, &ads, &ct).map_err(|e| NtsPacketError.AuthFailed);
+}
+
+fn parse_encrypted_cookies(pt: &Bytes) -> Result<List<Bytes>, NtsPacketError>
+  intent "復号した拡張フィールド列から 0x0204 NTS Cookie を抽出する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cookies = List.new();
+  let mut pos = 0;
+  let n = pt.byte_len();
+  while pos < n {
+    if pos + 4 > n {
+      return Err(NtsPacketError.BadExtensionFormat);
+    }
+    let ftype = u16_be(&pt, pos);
+    let flen = u16_be(&pt, pos + 2);
+    if flen < 4 || flen % 4 != 0 || pos + flen > n {
+      return Err(NtsPacketError.BadExtensionFormat);
+    }
+    if ftype == ext_cookie() {
+      let ck = pt.slice(pos + 4, pos + flen).map_err(|e| NtsPacketError.BadExtensionFormat)?;
+      if ck.byte_len() > 0 && cookies.len() < 8 {
+        cookies.push(ck);
+      }
+    }
+    pos = pos + flen;
+  }
+  return Ok(cookies);
+}
+
+// ---- クライアント側の応答検証 ----
+
+pub struct VerifiedNtsResponse {
+  packet: Packet,
+  unique_id: Bytes,
+  new_cookies: List<Bytes>,
+  is_ntsn: Bool,
+}
+
+// 応答パケットを検証する。平文 NTP 応答（Authenticator なし）は必ず拒否する。
+// ただし RFC 8915 §5.7 の NTSN KoD（stratum=0, ref_id="NTSN", Unique ID 付き）は NTS-KE 再実行シグナルとして識別する。
+pub fn verify_nts_response(wire: &Bytes, s2c: &Secret) -> Result<VerifiedNtsResponse, NtsPacketError>
+  intent "NTS 応答パケットを検証し、復号された新しい cookie と基本パケットを返す（平文降格は拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let sc = scan_nts_packet(&wire)?;
+  if sc.base_pkt.mode != 4 {
+    return Err(NtsPacketError.BadBasePacket);
+  }
+  if sc.unique_id.is_none() {
+    return Err(NtsPacketError.MissingUniqueId);
+  }
+  let uid = sc.unique_id.unwrap_or(Bytes.new());
+  // NTSN KoD の確認（RFC 8915 §5.7: サーバーが cookie を復号できないとき Authenticator なしで返す）
+  if sc.auth_pos < 0 {
+    match kod_code(&sc.base_pkt) {
+      Some(code) => {
+        if code == "NTSN" {
+          return Ok(VerifiedNtsResponse { packet: sc.base_pkt, unique_id: uid, new_cookies: List.new(), is_ntsn: true });
+        }
+      }
+      None => {}
+    }
+    return Err(NtsPacketError.PlaintextDowngrade);
+  }
+  let pt = verify_authenticator(&wire, sc.auth_pos, sc.auth_len, &s2c)?;
+  let cookies = parse_encrypted_cookies(&pt)?;
+  return Ok(VerifiedNtsResponse { packet: sc.base_pkt, unique_id: uid, new_cookies: cookies, is_ntsn: false });
+}
+
+// ---- サーバー側の要求解析・応答組み立て ----
+
+pub struct ParsedNtsRequest {
+  packet: Packet,
+  unique_id: Bytes,
+  cookie: Bytes,
+  placeholder_count: Int,
+  auth_pos: Int,
+  auth_len: Int,
+  request_len: Int,
+}
+
+pub fn parse_nts_request(wire: &Bytes) -> Result<ParsedNtsRequest, NtsPacketError>
+  intent "受信した mode 3 NTS 要求を解析する（平文要求は拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let sc = scan_nts_packet(&wire)?;
+  if sc.base_pkt.mode != 3 {
+    return Err(NtsPacketError.BadBasePacket);
+  }
+  if sc.unique_id.is_none() {
+    return Err(NtsPacketError.MissingUniqueId);
+  }
+  if sc.cookie.is_none() {
+    return Err(NtsPacketError.MissingCookie);
+  }
+  if sc.auth_pos < 0 {
+    return Err(NtsPacketError.MissingAuthenticator);
+  }
+  return Ok(ParsedNtsRequest { packet: sc.base_pkt, unique_id: sc.unique_id.unwrap_or(Bytes.new()), cookie: sc.cookie.unwrap_or(Bytes.new()), placeholder_count: sc.placeholder_count, auth_pos: sc.auth_pos, auth_len: sc.auth_len, request_len: wire.byte_len() });
+}
+
+pub fn verify_nts_request_auth(wire: &Bytes, req: &ParsedNtsRequest, c2s: &Secret) -> Result<Int, NtsPacketError>
+  intent "解析済み NTS 要求の Authenticator を C2S 鍵で検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let unused = verify_authenticator(&wire, req.auth_pos, req.auth_len, &c2s)?;
+  return Ok(0);
+}
+
+pub fn build_nts_response(base_pkt: &Packet, unique_id: &Bytes, new_cookies: &List<Bytes>, s2c: &Secret, nonce16: &Bytes, max_len: Int) -> Result<Bytes, NtsPacketError>
+  intent "認証済みの mode 4 NTS 応答を組み立てる（max_len = 要求長を超えない範囲で新しい cookie を含める）"
+  requires none
+  ensures none
+  effects none
+{
+  let hdr = encode_packet(&base_pkt).map_err(|e| NtsPacketError.BadBasePacket)?;
+  let mut aad = Bytes.new();
+  aad.extend(&hdr);
+  encode_ext_raw(&mut aad, ext_unique_id(), &unique_id);
+
+  let mut limit = max_len;
+  if limit > max_packet() {
+    limit = max_packet();
+  }
+  // 応答長が limit（要求長）を超えない範囲で新しい cookie を詰める
+  let mut enc_pt = Bytes.new();
+  let mut i = 0;
+  while i < new_cookies.len() {
+    let ck = new_cookies.get(i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    let add_len = 4 + pad4_len(ck.byte_len());
+    // 応答サイズ見積り: aad + auth_hdr(8) + pad4(nonce) + pad4(16 + enc_pt + add_len)
+    let est = aad.byte_len() + 8 + pad4_len(nonce16.byte_len()) + pad4_len(16 + enc_pt.byte_len() + add_len);
+    if est <= limit {
+      encode_inner_ext(&mut enc_pt, ext_cookie(), &ck);
+    }
+    i = i + 1;
+  }
+  let auth_ext = build_authenticator_ext(&aad, &s2c, &nonce16, &enc_pt)?;
+  let mut wire = Bytes.with_capacity(aad.byte_len() + auth_ext.byte_len());
+  wire.extend(&aad);
+  wire.extend(&auth_ext);
+  if wire.byte_len() > limit {
+    return Err(NtsPacketError.PacketTooLarge);
+  }
+  return Ok(wire);
+}
+
+pub fn build_ntsn_kod(req_xmit_ts: &NtpTime, unique_id: &Bytes) -> Result<Bytes, NtsPacketError>
+  intent "RFC 8915 §5.7 の NTSN KoD 応答（Unique ID エコー付き）を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let ref_id = "NTSN".as_bytes();
+  let pkt = new_packet(3, 4, 0, 0, 0, 0, 0, ref_id, new_ntp_time(0, 0), req_xmit_ts.clone(), new_ntp_time(0, 0), new_ntp_time(0, 0));
+  let hdr = encode_packet(&pkt).map_err(|e| NtsPacketError.BadBasePacket)?;
+  let mut out = Bytes.new();
+  out.extend(&hdr);
+  encode_ext_raw(&mut out, ext_unique_id(), &unique_id);
+  return Ok(out);
+}

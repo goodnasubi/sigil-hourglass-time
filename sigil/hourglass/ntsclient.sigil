@@ -1,0 +1,428 @@
+// NTS クライアント状態機械（ADR 0074 決定 2 の段 3 割当て・決定 3）。
+// - 応答ごとに返る新しい cookie を保持し、残りが 4 個を下回ったら Cookie Placeholder で補充を優先する
+// - cookie が尽きる・認証子の不正・NTSN KoD では NTS-KE をやり直す
+// - NTS-KE の再接続バックオフは初期 60 秒（1 分）、失敗ごと 2 倍、上限 3,600 秒（1 時間）
+// - 要求識別子（Unique ID）と送信時刻 T1 を 1 回限り対応付け、再送・期限切れ・平文降格を拒否する（平文 NTP へのフォールバック経路は持たない）
+
+module hourglass.ntsclient
+  targets server
+  trust none
+
+use hourglass.leap.leap_notice_valid;
+use hourglass.ntptime.is_zero;
+use hourglass.ntptime.ntp_to_unix_ns;
+use hourglass.ntptime.unix_ns_to_ntp;
+use hourglass.nts.NtsPacketError;
+use hourglass.nts.build_nts_request;
+use hourglass.nts.verify_nts_response;
+use hourglass.ntske.NtsKeResult;
+use hourglass.packet.NtpTime;
+use hourglass.packet.matches_request;
+use hourglass.packet.new_ntp_time;
+use hourglass.packet.new_packet;
+use hourglass.sample.Measurement;
+use hourglass.sample.measure;
+use hourglass.sample.new_sample;
+use hourglass.sample.precision_to_ns;
+use hourglass.sample.short_to_ns;
+
+pub fn cookie_max() -> Int
+  intent "保持する NTS cookie の上限"
+  requires none
+  ensures result == 8
+  effects none
+{
+  return 8;
+}
+
+pub fn cookie_low_watermark() -> Int
+  intent "cookie 補充を優先するしきい値（4 個未満で補充を優先）"
+  requires none
+  ensures result == 4
+  effects none
+{
+  return 4;
+}
+
+pub fn ntske_backoff_init_s() -> Int
+  intent "NTS-KE 再接続バックオフの初期値（秒。1 分）"
+  requires none
+  ensures result == 60
+  effects none
+{
+  return 60;
+}
+
+pub fn ntske_backoff_max_s() -> Int
+  intent "NTS-KE 再接続バックオフの上限（秒。1 時間）"
+  requires none
+  ensures result == 3600
+  effects none
+{
+  return 3600;
+}
+
+pub fn nts_reply_timeout_ns() -> Int
+  intent "NTS 応答を待つ期限（ナノ秒。5 秒）"
+  requires none
+  ensures result == 5000000000
+  effects none
+{
+  return 5000000000;
+}
+
+pub struct NtsPending {
+  t1: NtpTime,
+  unique_id: Bytes,
+  deadline_mono_ns: Int,
+}
+
+pub struct NtsClient {
+  c2s: Option<Bytes>,
+  s2c: Option<Bytes>,
+  cookies: List<Bytes>,
+  need_ntske: Bool,
+  ntske_backoff_s: Int,
+  next_ntske_mono_ns: Int,
+  pending: Option<NtsPending>,
+  ntp_host: String,
+  ntp_port: Int,
+}
+
+pub fn nts_client_new(default_host: String, default_port: Int) -> NtsClient
+  intent "初期状態（NTS-KE が必要）の NTS クライアントを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: default_host, ntp_port: default_port };
+}
+
+pub fn can_run_ntske(c: &NtsClient, now_mono_ns: Int) -> Bool
+  intent "NTS-KE を実行してよい時刻か判定する（バックオフ期間中は false）"
+  requires none
+  ensures none
+  effects none
+{
+  return c.need_ntske && now_mono_ns >= c.next_ntske_mono_ns;
+}
+
+pub fn on_ntske_succeeded(c: &NtsClient, c2s: &Secret, s2c: &Secret, res: &NtsKeResult) -> NtsClient
+  intent "NTS-KE 成功時に鍵・cookie・エンドポイントを反映し、バックオフを初期値（60 秒）へ戻す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cks = List.new();
+  let mut i = 0;
+  while i < res.cookies.len() && cks.len() < cookie_max() {
+    cks.push(res.cookies.get(i).map(|x| x.clone()).unwrap_or(Bytes.new()));
+    i = i + 1;
+  }
+  return NtsClient { c2s: Some(c2s.expose()), s2c: Some(s2c.expose()), cookies: cks, need_ntske: false, ntske_backoff_s: ntske_backoff_init_s(), next_ntske_mono_ns: 0, pending: None, ntp_host: res.ntp_host.clone(), ntp_port: res.ntp_port };
+}
+
+pub fn on_ntske_failed(c: &NtsClient, now_mono_ns: Int) -> NtsClient
+  intent "NTS-KE 失敗時にバックオフを設定し、次回間隔を 2 倍（上限 3,600 秒）にする"
+  requires none
+  ensures none
+  effects none
+{
+  let wait_ns = c.ntske_backoff_s * 1000000000;
+  let mut next_b = c.ntske_backoff_s * 2;
+  if next_b > ntske_backoff_max_s() {
+    next_b = ntske_backoff_max_s();
+  }
+  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: true, ntske_backoff_s: next_b, next_ntske_mono_ns: now_mono_ns + wait_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+}
+
+// 送信後に残る cookie 数に応じて、付与すべき Cookie Placeholder の数を決める。
+// 残りが 4 個を下回ったら補充を優先し、最大 8 個（1 + placeholder 個）まで補充を要求する。
+pub fn placeholder_count_for(remaining_cookies: Int) -> Int
+  intent "残り cookie 数に応じた Cookie Placeholder の数を返す（4 未満なら補充優先）"
+  requires 0 <= remaining_cookies
+  ensures 0 <= result && result <= 7
+  effects none
+{
+  if remaining_cookies < cookie_low_watermark() {
+    let want = cookie_max() - remaining_cookies - 1;
+    if want > 7 {
+      return 7;
+    }
+    if want < 0 {
+      return 0;
+    }
+    return want;
+  }
+  return 0;
+}
+
+pub enum NtsClientError {
+  NeedNtsKe,
+  AlreadyPending,
+  BadRequestParams,
+}
+
+pub fn nts_client_error_code(e: &NtsClientError) -> Int
+  intent "NtsClientError の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 3
+  effects none
+{
+  return match e {
+    NtsClientError.NeedNtsKe => 1,
+    NtsClientError.AlreadyPending => 2,
+    NtsClientError.BadRequestParams => 3,
+  };
+}
+
+fn zero4() -> Bytes
+  intent "4 バイトの 0"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(4);
+  b.push(0);
+  b.push(0);
+  b.push(0);
+  b.push(0);
+  return b;
+}
+
+pub fn prepare_nts_request(c: &NtsClient, now_mono_ns: Int, t1_utc_ns: Int, nonce10: Int, unique_id: &Bytes, aead_nonce16: &Bytes) -> Result<(NtsClient, Bytes), NtsClientError>
+  intent "保持中の cookie を 1 つ消費して認証済み NTS 要求を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if c.need_ntske || c.cookies.len() == 0 || c.c2s.is_none() || c.s2c.is_none() {
+    return Err(NtsClientError.NeedNtsKe);
+  }
+  if c.pending.is_some() {
+    let pend = c.pending.clone().unwrap_or(NtsPending { t1: new_ntp_time(0, 0), unique_id: Bytes.new(), deadline_mono_ns: 0 });
+    if now_mono_ns <= pend.deadline_mono_ns {
+      return Err(NtsClientError.AlreadyPending);
+    }
+  }
+  if nonce10 < 0 || nonce10 > 1023 || unique_id.byte_len() < 32 || aead_nonce16.byte_len() != 16 {
+    return Err(NtsClientError.BadRequestParams);
+  }
+  let base_res = unix_ns_to_ntp(t1_utc_ns);
+  if base_res.is_err() {
+    return Err(NtsClientError.BadRequestParams);
+  }
+  let base = base_res.unwrap_or(new_ntp_time(0, 0));
+  let frac = base.frac - base.frac % 1024 + nonce10;
+  let t1 = new_ntp_time(base.secs, frac);
+  let pkt = new_packet(0, 3, 0, 6, 0 - 20, 0, 0, zero4(), new_ntp_time(0, 0), new_ntp_time(0, 0), new_ntp_time(0, 0), t1.clone());
+
+  // 先頭の cookie を 1 つ消費（使い捨て）
+  let used_cookie = c.cookies.get(0).map(|x| x.clone()).unwrap_or(Bytes.new());
+  let mut rest_cookies = List.new();
+  let mut i = 1;
+  while i < c.cookies.len() {
+    rest_cookies.push(c.cookies.get(i).map(|x| x.clone()).unwrap_or(Bytes.new()));
+    i = i + 1;
+  }
+  let ph_count = placeholder_count_for(rest_cookies.len());
+  let c2s_sec = Secret.from_bytes(c.c2s.clone().unwrap_or(Bytes.new()));
+  let wire = build_nts_request(&pkt, &unique_id, &used_cookie, ph_count, &c2s_sec, &aead_nonce16).map_err(|e| NtsClientError.BadRequestParams)?;
+
+  let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: rest_cookies, need_ntske: false, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: Some(NtsPending { t1: t1, unique_id: unique_id.clone(), deadline_mono_ns: now_mono_ns + nts_reply_timeout_ns() }), ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+  return Ok((next_c, wire));
+}
+
+pub enum NtsReply {
+  Measured(Measurement, Int, Int),
+  NeedNtsKe(Int),
+  Rejected(Int),
+}
+
+// 拒否・再実行理由コード
+pub fn nts_reason_replay_or_unmatched() -> Int
+  intent "理由: 未発行・再送・T1 または Unique ID 不一致"
+  requires none
+  ensures result == 1
+  effects none
+{
+  return 1;
+}
+
+pub fn nts_reason_expired() -> Int
+  intent "理由: 応答期限切れ"
+  requires none
+  ensures result == 2
+  effects none
+{
+  return 2;
+}
+
+pub fn nts_reason_plaintext_downgrade() -> Int
+  intent "理由: 平文降格（Authenticator なしの平文応答を拒否）"
+  requires none
+  ensures result == 3
+  effects none
+{
+  return 3;
+}
+
+pub fn nts_reason_auth_failed() -> Int
+  intent "理由: Authenticator 検証失敗（NTS-KE 再実行が必要）"
+  requires none
+  ensures result == 4
+  effects none
+{
+  return 4;
+}
+
+pub fn nts_reason_ntsn() -> Int
+  intent "理由: NTSN KoD（NTS-KE 再実行が必要）"
+  requires none
+  ensures result == 5
+  effects none
+{
+  return 5;
+}
+
+pub fn nts_reason_cookies_exhausted() -> Int
+  intent "理由: cookie が尽きた（NTS-KE 再実行が必要）"
+  requires none
+  ensures result == 6
+  effects none
+{
+  return 6;
+}
+
+pub fn nts_reason_bad_packet() -> Int
+  intent "理由: パケット・時刻・標本が不正"
+  requires none
+  ensures result == 7
+  effects none
+{
+  return 7;
+}
+
+pub fn nts_reply_kind(r: &NtsReply) -> Int
+  intent "NtsReply の種別（1=Measured, 2=NeedNtsKe, 3=Rejected）"
+  requires none
+  ensures 1 <= result && result <= 3
+  effects none
+{
+  return match r {
+    NtsReply.Measured(m, l, s) => 1,
+    NtsReply.NeedNtsKe(code) => 2,
+    NtsReply.Rejected(code) => 3,
+  };
+}
+
+pub fn nts_reply_code(r: &NtsReply) -> Int
+  intent "NtsReply の理由コード（Measured は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    NtsReply.Measured(m, l, s) => 0,
+    NtsReply.NeedNtsKe(code) => code,
+    NtsReply.Rejected(code) => code,
+  };
+}
+
+fn trigger_ntske(c: &NtsClient) -> NtsClient
+  intent "cookie を破棄し NTS-KE 再実行が必要な状態へ遷移させる"
+  requires none
+  ensures none
+  effects none
+{
+  return NtsClient { c2s: None, s2c: None, cookies: List.new(), need_ntske: true, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+}
+
+pub fn on_nts_timeout(c: &NtsClient, now_mono_ns: Int) -> NtsClient
+  intent "応答期限切れを処理する（cookie が尽きていれば NTS-KE 再実行へ遷移）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut need = c.need_ntske;
+  if c.cookies.len() == 0 {
+    need = true;
+  }
+  return NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: c.cookies.clone(), need_ntske: need, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+}
+
+// 受信した NTS 応答を検証し、クライアント状態を更新する。
+// 平文降格は必ず拒否する。再送（pending が既に消費済み）・期限切れ・T1/Unique ID 不一致も拒否する。
+pub fn on_nts_response(c: &NtsClient, wire: &Bytes, now_mono_ns: Int, t4_utc_ns: Int, pivot_secs: Int, max_delay_ns: Int) -> (NtsClient, NtsReply)
+  intent "NTS 応答を検証し、測定結果・NTS-KE 再実行要求・拒否のいずれかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if c.pending.is_none() {
+    return (c.clone(), NtsReply.Rejected(nts_reason_replay_or_unmatched()));
+  }
+  let pend = c.pending.clone().unwrap_or(NtsPending { t1: new_ntp_time(0, 0), unique_id: Bytes.new(), deadline_mono_ns: 0 });
+  if now_mono_ns > pend.deadline_mono_ns {
+    let next_c = on_nts_timeout(&c, now_mono_ns);
+    return (next_c, NtsReply.Rejected(nts_reason_expired()));
+  }
+  if c.s2c.is_none() {
+    return (trigger_ntske(&c), NtsReply.NeedNtsKe(nts_reason_auth_failed()));
+  }
+  let s2c_sec = Secret.from_bytes(c.s2c.clone().unwrap_or(Bytes.new()));
+  match verify_nts_response(&wire, &s2c_sec) {
+    Err(err) => {
+      return match err {
+        NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_plaintext_downgrade())),
+        NtsPacketError.AuthFailed => (trigger_ntske(&c), NtsReply.NeedNtsKe(nts_reason_auth_failed())),
+        _ => (c.clone(), NtsReply.Rejected(nts_reason_bad_packet())),
+      };
+    }
+    Ok(vr) => {
+      // T1 と Unique ID の一致確認（偽装・再送防止）
+      if !matches_request(&vr.packet, &pend.t1) || !ct_eq(&vr.unique_id, &pend.unique_id) {
+        return (c.clone(), NtsReply.Rejected(nts_reason_replay_or_unmatched()));
+      }
+      if vr.is_ntsn {
+        return (trigger_ntske(&c), NtsReply.NeedNtsKe(nts_reason_ntsn()));
+      }
+
+      // 認証済みかつ T1/Unique ID 一致: pending を消費し、新しい cookie を保持する
+      let mut next_cookies = c.cookies.clone();
+      let mut i = 0;
+      while i < vr.new_cookies.len() && next_cookies.len() < cookie_max() {
+        next_cookies.push(vr.new_cookies.get(i).map(|x| x.clone()).unwrap_or(Bytes.new()));
+        i = i + 1;
+      }
+      let mut need_ke = false;
+      if next_cookies.len() == 0 {
+        need_ke = true;
+      }
+      let next_c = NtsClient { c2s: c.c2s.clone(), s2c: c.s2c.clone(), cookies: next_cookies, need_ntske: need_ke, ntske_backoff_s: c.ntske_backoff_s, next_ntske_mono_ns: c.next_ntske_mono_ns, pending: None, ntp_host: c.ntp_host.clone(), ntp_port: c.ntp_port };
+
+      // NTP 測定の検証
+      let resp = vr.packet;
+      if resp.li == 3 || resp.stratum < 1 || resp.stratum > 15 || is_zero(&resp.recv_ts) || is_zero(&resp.xmit_ts) {
+        return (next_c, NtsReply.Rejected(nts_reason_bad_packet()));
+      }
+      if !leap_notice_valid(resp.li, t4_utc_ns / 1000000000) {
+        return (next_c, NtsReply.Rejected(nts_reason_bad_packet()));
+      }
+      let t1_r = ntp_to_unix_ns(&pend.t1, pivot_secs);
+      let t2_r = ntp_to_unix_ns(&resp.recv_ts, pivot_secs);
+      let t3_r = ntp_to_unix_ns(&resp.xmit_ts, pivot_secs);
+      let rd_r = short_to_ns(resp.root_delay);
+      let disp_r = short_to_ns(resp.root_dispersion);
+      let prec_r = precision_to_ns(resp.precision);
+      if t1_r.is_err() || t2_r.is_err() || t3_r.is_err() || rd_r.is_err() || disp_r.is_err() || prec_r.is_err() {
+        return (next_c, NtsReply.Rejected(nts_reason_bad_packet()));
+      }
+      let smp = new_sample(t1_r.unwrap_or(0), t2_r.unwrap_or(0), t3_r.unwrap_or(0), t4_utc_ns, rd_r.unwrap_or(0), disp_r.unwrap_or(0), prec_r.unwrap_or(0));
+      return match measure(&smp, max_delay_ns) {
+        Ok(m) => (next_c, NtsReply.Measured(m, resp.li, resp.stratum)),
+        Err(e) => (next_c, NtsReply.Rejected(nts_reason_bad_packet())),
+      };
+    }
+  }
+}

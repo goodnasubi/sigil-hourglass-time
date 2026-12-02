@@ -1,0 +1,115 @@
+// hourglass-time の NTS-KE サーバー CLI（ADR 0074 決定 2・3・6 の第 3 段）。
+// 非特権ポート（既定 5123）で待ち受け、起動側が TCP 4460 へ転送する。
+
+module hourglass.ntsked
+  targets server
+  trust none
+
+use hourglass.ntske.new_cookie_key_ring;
+use hourglass.ntsnet.ntske_serve_loop;
+
+fn hex_nibble(c: Int) -> Int
+  intent "16 進 ASCII 1 文字を 0..15 にする（不正は -1）"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87;
+  }
+  return 0 - 1;
+}
+
+fn decode_hex(s: &String) -> Option<Bytes>
+  intent "16 進文字列を Bytes へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() % 2 != 0 {
+    return None;
+  }
+  let mut out = Bytes.with_capacity(b.byte_len() / 2);
+  let mut i = 0;
+  while i < b.byte_len() {
+    let hi = hex_nibble(b.get(i).unwrap_or(0));
+    let lo = hex_nibble(b.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    out.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(out);
+}
+
+fn env_int(name: String, default: Int) -> Int
+  intent "環境変数を整数として読む"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "NTS-KE サーバーを起動する"
+  requires none
+  ensures none
+  effects env, net.server, random, task.suspend
+{
+  let mut host = env.get(&"HOURGLASS_NTSKE_HOST").unwrap_or("");
+  if host == "" {
+    host = "127.0.0.1";
+  }
+  let port = env_int("HOURGLASS_NTSKE_PORT", 5123);
+  let budget = env_int("HOURGLASS_NTSKE_BUDGET", 0 - 1);
+  let cert_hex = env.get(&"HOURGLASS_NTS_CERT_HEX").unwrap_or("");
+  let key_hex = env.get(&"HOURGLASS_NTS_KEY_HEX").unwrap_or("");
+  let ckey_hex = env.get(&"HOURGLASS_NTS_COOKIE_KEY_HEX").unwrap_or("");
+  let ckey_id = env_int("HOURGLASS_NTS_COOKIE_KEY_ID", 1);
+
+  let cert_opt = decode_hex(&cert_hex);
+  let key_opt = decode_hex(&key_hex);
+  let ckey_opt = decode_hex(&ckey_hex);
+  if cert_opt.is_none() || key_opt.is_none() || ckey_opt.is_none() {
+    return 0 - 1;
+  }
+  let cert_der = cert_opt.unwrap_or(Bytes.new());
+  let key_bytes = key_opt.unwrap_or(Bytes.new());
+  let ckey_bytes = ckey_opt.unwrap_or(Bytes.new());
+  if key_bytes.byte_len() != 32 || ckey_bytes.byte_len() != 32 {
+    return 0 - 2;
+  }
+  let ring_opt = new_cookie_key_ring(ckey_id, ckey_bytes);
+  match ring_opt {
+    None => {
+      return 0 - 3;
+    }
+    Some(ring) => {
+      let mut chain = List.new();
+      chain.push(cert_der);
+      let ntp_host_str = env.get(&"HOURGLASS_NTS_NTP_HOST").unwrap_or("");
+      let mut ntp_host_opt = None;
+      if ntp_host_str != "" {
+        ntp_host_opt = Some(ntp_host_str);
+      }
+      let ntp_port_val = env_int("HOURGLASS_NTS_NTP_PORT", 0);
+      let mut ntp_port_opt = None;
+      if ntp_port_val > 0 && ntp_port_val <= 65535 {
+        ntp_port_opt = Some(ntp_port_val);
+      }
+      return match net.listen(&host, port, 64) {
+        Ok(listener) => ntske_serve_loop(&listener, &chain, &key_bytes, &ring, &ntp_host_opt, &ntp_port_opt, budget),
+        Err(e) => 0 - 4,
+      };
+    }
+  }
+}

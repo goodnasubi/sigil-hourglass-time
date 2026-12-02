@@ -1,0 +1,613 @@
+// NTS-KE（RFC 8915 §4）レコード符号化・復号、信頼範囲検証、cookie の鍵管理（ADR 0074 決定 3）。
+// 既定ポートは TCP 4460（実装の待受は非特権ポート既定 5123、起動側が 4460 へ転送）。
+
+module hourglass.ntske
+  targets server
+  trust none
+
+use hourglass.aessiv.aead_aes_siv_cmac_256_id;
+use hourglass.aessiv.aes_siv_cmac_256_open;
+use hourglass.aessiv.aes_siv_cmac_256_seal;
+
+pub fn ntske_default_port() -> Int
+  intent "NTS-KE の既定 TCP ポート番号（RFC 8915）"
+  requires none
+  ensures result == 4460
+  effects none
+{
+  return 4460;
+}
+
+pub fn ntske_rec_eom() -> Int
+  intent "End of Message レコード種別 (0)"
+  requires none
+  ensures result == 0
+  effects none
+{
+  return 0;
+}
+
+pub fn ntske_rec_next_proto() -> Int
+  intent "NTS Next Protocol Negotiation レコード種別 (1)"
+  requires none
+  ensures result == 1
+  effects none
+{
+  return 1;
+}
+
+pub fn ntske_rec_error() -> Int
+  intent "Error レコード種別 (2)"
+  requires none
+  ensures result == 2
+  effects none
+{
+  return 2;
+}
+
+pub fn ntske_rec_warning() -> Int
+  intent "Warning レコード種別 (3)"
+  requires none
+  ensures result == 3
+  effects none
+{
+  return 3;
+}
+
+pub fn ntske_rec_aead() -> Int
+  intent "AEAD Algorithm Negotiation レコード種別 (4)"
+  requires none
+  ensures result == 4
+  effects none
+{
+  return 4;
+}
+
+pub fn ntske_rec_cookie() -> Int
+  intent "New Cookie for NTPv4 レコード種別 (5)"
+  requires none
+  ensures result == 5
+  effects none
+{
+  return 5;
+}
+
+pub fn ntske_rec_ntp_server() -> Int
+  intent "NTPv4 Server Negotiation レコード種別 (6)"
+  requires none
+  ensures result == 6
+  effects none
+{
+  return 6;
+}
+
+pub fn ntske_rec_ntp_port() -> Int
+  intent "NTPv4 Port Negotiation レコード種別 (7)"
+  requires none
+  ensures result == 7
+  effects none
+{
+  return 7;
+}
+
+pub struct NtsKeRecord {
+  critical: Bool,
+  rtype: Int,
+  body: Bytes,
+}
+
+pub enum NtsKeError {
+  Malformed,
+  MissingEom,
+  UnknownCritical,
+  ServerError(Int),
+  UnsupportedProtocol,
+  UnsupportedAead,
+  NoCookies,
+  TooManyCookies,
+  UntrustedNtpServer,
+  BadPort,
+  CookieCryptoFailed,
+}
+
+pub fn ntske_error_code(e: &NtsKeError) -> Int
+  intent "NtsKeError の種別番号を返す"
+  requires none
+  ensures 1 <= result && result <= 11
+  effects none
+{
+  return match e {
+    NtsKeError.Malformed => 1,
+    NtsKeError.MissingEom => 2,
+    NtsKeError.UnknownCritical => 3,
+    NtsKeError.ServerError(c) => 4,
+    NtsKeError.UnsupportedProtocol => 5,
+    NtsKeError.UnsupportedAead => 6,
+    NtsKeError.NoCookies => 7,
+    NtsKeError.TooManyCookies => 8,
+    NtsKeError.UntrustedNtpServer => 9,
+    NtsKeError.BadPort => 10,
+    NtsKeError.CookieCryptoFailed => 11,
+  };
+}
+
+fn u16_be(b: &Bytes, p: Int) -> Int
+  intent "2 バイトビッグエンディアン"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 256 + b.get(p + 1).unwrap_or(0);
+}
+
+fn u32_be(b: &Bytes, p: Int) -> Int
+  intent "4 バイトビッグエンディアン"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return u16_be(&b, p) * 65536 + u16_be(&b, p + 2);
+}
+
+fn push_u16(out: &mut Bytes, v: Int) -> Int
+  intent "2 バイトビッグエンディアン追記"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+fn push_u32(out: &mut Bytes, v: Int) -> Int
+  intent "4 バイトビッグエンディアン追記"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(v >> 24 & 255);
+  out.push(v >> 16 & 255);
+  out.push(v >> 8 & 255);
+  out.push(v & 255);
+  return 0;
+}
+
+pub fn encode_record(out: &mut Bytes, critical: Bool, rtype: Int, body: &Bytes) -> Int
+  intent "NTS-KE レコード 1 つを追記する"
+  requires 0 <= rtype && rtype <= 32767
+  ensures none
+  effects none
+{
+  let mut hdr = rtype;
+  if critical {
+    hdr = hdr | 32768;
+  }
+  push_u16(&mut out, hdr);
+  push_u16(&mut out, body.byte_len());
+  out.extend(&body);
+  return 0;
+}
+
+pub fn decode_records(wire: &Bytes) -> Result<List<NtsKeRecord>, NtsKeError>
+  intent "NTS-KE レコード列を復号し End of Message まで検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if wire.byte_len() < 4 || wire.byte_len() > 16384 {
+    return Err(NtsKeError.Malformed);
+  }
+  let mut recs = List.new();
+  let mut pos = 0;
+  let mut saw_eom = false;
+  while pos < wire.byte_len() && !saw_eom {
+    if pos + 4 > wire.byte_len() {
+      return Err(NtsKeError.Malformed);
+    }
+    let hdr = u16_be(&wire, pos);
+    let critical = (hdr & 32768) != 0;
+    let rtype = hdr & 32767;
+    let blen = u16_be(&wire, pos + 2);
+    pos = pos + 4;
+    if pos + blen > wire.byte_len() {
+      return Err(NtsKeError.Malformed);
+    }
+    let body = wire.slice(pos, pos + blen).map_err(|e| NtsKeError.Malformed)?;
+    pos = pos + blen;
+    if rtype == 0 {
+      if blen != 0 {
+        return Err(NtsKeError.Malformed);
+      }
+      saw_eom = true;
+    } else {
+      recs.push(NtsKeRecord { critical: critical, rtype: rtype, body: body });
+    }
+  }
+  if !saw_eom {
+    return Err(NtsKeError.MissingEom);
+  }
+  if pos != wire.byte_len() {
+    return Err(NtsKeError.Malformed);
+  }
+  return Ok(recs);
+}
+
+// ---- クライアント要求・応答 ----
+
+pub fn build_ntske_request() -> Bytes
+  intent "NTPv4 + AEAD_AES_SIV_CMAC_256 を要求する NTS-KE クライアント要求を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(20);
+  let mut proto = Bytes.with_capacity(2);
+  push_u16(&mut proto, 0);  // NTPv4
+  encode_record(&mut out, true, 1, &proto);
+  let mut aead = Bytes.with_capacity(2);
+  push_u16(&mut aead, aead_aes_siv_cmac_256_id());
+  encode_record(&mut out, true, 4, &aead);
+  encode_record(&mut out, true, 0, &Bytes.new());
+  return out;
+}
+
+pub struct NtsKeResult {
+  ntp_host: String,
+  ntp_port: Int,
+  aead_alg: Int,
+  cookies: List<Bytes>,
+}
+
+fn str_eq_ci(a: &String, b: &String) -> Bool
+  intent "ASCII の大小文字を区別せずに文字列一致を判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let ab = a.as_bytes();
+  let bb = b.as_bytes();
+  if ab.byte_len() != bb.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < ab.byte_len() {
+    let mut ca = ab.get(i).unwrap_or(0);
+    let mut cb = bb.get(i).unwrap_or(0);
+    if ca >= 65 && ca <= 90 {
+      ca = ca + 32;
+    }
+    if cb >= 65 && cb <= 90 {
+      cb = cb + 32;
+    }
+    if ca != cb {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn is_allowed_host(host: &String, allowed_hosts: &List<String>) -> Bool
+  intent "示された NTP エンドポイントが設定された信頼範囲内か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < allowed_hosts.len() {
+    let h = allowed_hosts.get(i).map(|x| x.clone()).unwrap_or("");
+    if str_eq_ci(&host, &h) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn parse_ntske_response(wire: &Bytes, default_host: &String, default_port: Int, allowed_hosts: &List<String>) -> Result<NtsKeResult, NtsKeError>
+  intent "NTS-KE 応答を検証し、NTP エンドポイント（信頼範囲内）・AEAD・cookie 一覧を返す"
+  requires 1 <= default_port && default_port <= 65535
+  ensures none
+  effects none
+{
+  let recs = decode_records(&wire)?;
+  let mut has_ntp = false;
+  let mut aead = 0;
+  let mut cookies = List.new();
+  let mut ntp_host = default_host.clone();
+  let mut ntp_port = default_port;
+  let mut i = 0;
+  while i < recs.len() {
+    let r = recs.get(i).map(|x| x.clone()).unwrap_or(NtsKeRecord { critical: false, rtype: 0, body: Bytes.new() });
+    if r.rtype == 1 {
+      if r.body.byte_len() != 2 || u16_be(&r.body, 0) != 0 {
+        return Err(NtsKeError.UnsupportedProtocol);
+      }
+      has_ntp = true;
+    } else if r.rtype == 2 {
+      if r.body.byte_len() != 2 {
+        return Err(NtsKeError.Malformed);
+      }
+      return Err(NtsKeError.ServerError(u16_be(&r.body, 0)));
+    } else if r.rtype == 3 {
+      // Warning レコード（2 バイト）
+      if r.body.byte_len() != 2 {
+        return Err(NtsKeError.Malformed);
+      }
+    } else if r.rtype == 4 {
+      if r.body.byte_len() != 2 {
+        return Err(NtsKeError.Malformed);
+      }
+      let alg = u16_be(&r.body, 0);
+      if alg != aead_aes_siv_cmac_256_id() {
+        return Err(NtsKeError.UnsupportedAead);
+      }
+      aead = alg;
+    } else if r.rtype == 5 {
+      if r.body.byte_len() == 0 || r.body.byte_len() > 512 {
+        return Err(NtsKeError.Malformed);
+      }
+      if cookies.len() >= 8 {
+        return Err(NtsKeError.TooManyCookies);
+      }
+      cookies.push(r.body);
+    } else if r.rtype == 6 {
+      match r.body.to_string_utf8() {
+        Ok(s) => {
+          if s.byte_len() == 0 || !is_allowed_host(&s, &allowed_hosts) {
+            return Err(NtsKeError.UntrustedNtpServer);
+          }
+          ntp_host = s;
+        }
+        Err(e) => {
+          return Err(NtsKeError.Malformed);
+        }
+      }
+    } else if r.rtype == 7 {
+      if r.body.byte_len() != 2 {
+        return Err(NtsKeError.Malformed);
+      }
+      let pt = u16_be(&r.body, 0);
+      if pt < 1 || pt > 65535 {
+        return Err(NtsKeError.BadPort);
+      }
+      ntp_port = pt;
+    } else {
+      if r.critical {
+        return Err(NtsKeError.UnknownCritical);
+      }
+    }
+    i = i + 1;
+  }
+  if !has_ntp {
+    return Err(NtsKeError.UnsupportedProtocol);
+  }
+  if aead != aead_aes_siv_cmac_256_id() {
+    return Err(NtsKeError.UnsupportedAead);
+  }
+  if cookies.len() == 0 {
+    return Err(NtsKeError.NoCookies);
+  }
+  return Ok(NtsKeResult { ntp_host: ntp_host, ntp_port: ntp_port, aead_alg: aead, cookies: cookies });
+}
+
+// ---- サーバー側 cookie 鍵管理（RFC 8915 §6） ----
+
+pub struct CookieKey {
+  key_id: Int,
+  key: Secret,
+}
+
+pub struct CookieKeyRing {
+  current: CookieKey,
+  previous: Option<CookieKey>,
+}
+
+pub fn new_cookie_key_ring(key_id: Int, key_32: Bytes) -> Option<CookieKeyRing>
+  intent "32 バイトのマスター鍵で CookieKeyRing を作る"
+  requires none
+  ensures none
+  effects none
+{
+  if key_32.byte_len() != 32 {
+    return None;
+  }
+  return Some(CookieKeyRing { current: CookieKey { key_id: key_id, key: Secret.from_bytes(key_32) }, previous: None });
+}
+
+pub fn rotate_cookie_key(ring: &CookieKeyRing, new_key_id: Int, new_key_32: Bytes) -> Option<CookieKeyRing>
+  intent "新しい cookie 鍵へローテーションし、直前の鍵を previous に保持する"
+  requires none
+  ensures none
+  effects none
+{
+  if new_key_32.byte_len() != 32 {
+    return None;
+  }
+  let prev_key = CookieKey { key_id: ring.current.key_id, key: Secret.from_bytes(ring.current.key.expose()) };
+  return Some(CookieKeyRing { current: CookieKey { key_id: new_key_id, key: Secret.from_bytes(new_key_32) }, previous: Some(prev_key) });
+}
+
+// cookie 形式（104 バイト、4 バイト境界）:
+//   key_id(4B) || nonce(16B) || AEAD_AES_SIV_CMAC_256(key, [key_id, nonce], aead(2B) || 0x0000(2B) || c2s(32B) || s2c(32B))
+pub fn make_cookie(ring: &CookieKeyRing, c2s: &Secret, s2c: &Secret, nonce16: &Bytes) -> Result<Bytes, NtsKeError>
+  intent "C2S/S2C 鍵を現在のマスター鍵で暗号化した 104 バイトの NTS cookie を作る"
+  requires none
+  ensures none
+  effects none
+{
+  if c2s.byte_len() != 32 || s2c.byte_len() != 32 || nonce16.byte_len() != 16 {
+    return Err(NtsKeError.CookieCryptoFailed);
+  }
+  let mut kid_bytes = Bytes.with_capacity(4);
+  push_u32(&mut kid_bytes, ring.current.key_id);
+  let mut pt = Bytes.with_capacity(68);
+  push_u16(&mut pt, aead_aes_siv_cmac_256_id());
+  push_u16(&mut pt, 0);
+  pt.extend(&c2s.expose());
+  pt.extend(&s2c.expose());
+  let mut ads = List.new();
+  ads.push(kid_bytes.clone());
+  ads.push(nonce16.clone());
+  let sealed = aes_siv_cmac_256_seal(&ring.current.key, &ads, &pt).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let mut out = Bytes.with_capacity(4 + 16 + sealed.byte_len());
+  out.extend(&kid_bytes);
+  out.extend(&nonce16);
+  out.extend(&sealed);
+  return Ok(out);
+}
+
+pub fn open_cookie(ring: &CookieKeyRing, cookie: &Bytes) -> Result<(Secret, Secret), NtsKeError>
+  intent "NTS cookie を復号・検証し (C2S 鍵, S2C 鍵) を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if cookie.byte_len() != 104 {
+    return Err(NtsKeError.CookieCryptoFailed);
+  }
+  let kid = u32_be(&cookie, 0);
+  let kid_bytes = cookie.slice(0, 4).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let nonce16 = cookie.slice(4, 20).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let sealed = cookie.slice(20, 104).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let mut ads = List.new();
+  ads.push(kid_bytes);
+  ads.push(nonce16);
+
+  let mut key_opt = None;
+  if kid == ring.current.key_id {
+    key_opt = Some(Secret.from_bytes(ring.current.key.expose()));
+  } else {
+    match ring.previous {
+      Some(prev) => {
+        if kid == prev.key_id {
+          key_opt = Some(Secret.from_bytes(prev.key.expose()));
+        }
+      }
+      None => {}
+    }
+  }
+  if key_opt.is_none() {
+    return Err(NtsKeError.CookieCryptoFailed);
+  }
+  let k = key_opt.unwrap_or(Secret.from_bytes(Bytes.new()));
+  let pt = aes_siv_cmac_256_open(&k, &ads, &sealed).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  if pt.byte_len() != 68 || u16_be(&pt, 0) != aead_aes_siv_cmac_256_id() {
+    return Err(NtsKeError.CookieCryptoFailed);
+  }
+  let c2s = pt.slice(4, 36).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let s2c = pt.slice(36, 68).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  return Ok((Secret.from_bytes(c2s), Secret.from_bytes(s2c)));
+}
+
+// ---- サーバー側 NTS-KE 要求処理 ----
+
+fn build_error_response(code: Int) -> Bytes
+  intent "NTS-KE Error レコードだけの応答を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(10);
+  let mut eb = Bytes.with_capacity(2);
+  push_u16(&mut eb, code);
+  encode_record(&mut out, true, 2, &eb);
+  encode_record(&mut out, true, 0, &Bytes.new());
+  return out;
+}
+
+pub fn handle_ntske_request(req_wire: &Bytes, ring: &CookieKeyRing, c2s: &Secret, s2c: &Secret, nonces: &List<Bytes>, ntp_host_opt: &Option<String>, ntp_port_opt: &Option<Int>) -> Bytes
+  intent "NTS-KE 要求を検証し、cookie 付きの応答（または Error 応答）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let dec = decode_records(&req_wire);
+  if dec.is_err() {
+    return build_error_response(1);
+  }
+  let recs = dec.unwrap_or(List.new());
+  let mut want_ntp = false;
+  let mut want_siv = false;
+  let mut i = 0;
+  while i < recs.len() {
+    let r = recs.get(i).map(|x| x.clone()).unwrap_or(NtsKeRecord { critical: false, rtype: 0, body: Bytes.new() });
+    if r.rtype == 1 {
+      if r.body.byte_len() % 2 != 0 {
+        return build_error_response(1);
+      }
+      let mut p = 0;
+      while p < r.body.byte_len() {
+        if u16_be(&r.body, p) == 0 {
+          want_ntp = true;
+        }
+        p = p + 2;
+      }
+    } else if r.rtype == 4 {
+      if r.body.byte_len() % 2 != 0 {
+        return build_error_response(1);
+      }
+      let mut p = 0;
+      while p < r.body.byte_len() {
+        if u16_be(&r.body, p) == aead_aes_siv_cmac_256_id() {
+          want_siv = true;
+        }
+        p = p + 2;
+      }
+    } else {
+      if r.critical {
+        return build_error_response(0);
+      }
+    }
+    i = i + 1;
+  }
+  if !want_ntp || !want_siv {
+    return build_error_response(1);
+  }
+  let mut out = Bytes.new();
+  let mut proto = Bytes.with_capacity(2);
+  push_u16(&mut proto, 0);
+  encode_record(&mut out, true, 1, &proto);
+  let mut aead = Bytes.with_capacity(2);
+  push_u16(&mut aead, aead_aes_siv_cmac_256_id());
+  encode_record(&mut out, true, 4, &aead);
+
+  match ntp_host_opt {
+    Some(h) => {
+      let hb = h.as_bytes();
+      if hb.byte_len() > 0 {
+        encode_record(&mut out, false, 6, &hb);
+      }
+    }
+    None => {}
+  }
+  match ntp_port_opt {
+    Some(pt) => {
+      let mut pb = Bytes.with_capacity(2);
+      push_u16(&mut pb, pt);
+      encode_record(&mut out, false, 7, &pb);
+    }
+    None => {}
+  }
+
+  let mut count = nonces.len();
+  if count > 8 {
+    count = 8;
+  }
+  let mut j = 0;
+  while j < count {
+    let n16 = nonces.get(j).map(|x| x.clone()).unwrap_or(Bytes.new());
+    match make_cookie(&ring, &c2s, &s2c, &n16) {
+      Ok(ck) => {
+        encode_record(&mut out, false, 5, &ck);
+      }
+      Err(e) => {
+        return build_error_response(2);
+      }
+    }
+    j = j + 1;
+  }
+  encode_record(&mut out, true, 0, &Bytes.new());
+  return out;
+}

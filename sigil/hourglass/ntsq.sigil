@@ -1,0 +1,145 @@
+// hourglass-time の NTS クライアント CLI（NTS-KE + NTS 1 回問い合わせ。ADR 0074 決定 3・6 の第 3 段）。
+// 起動時の粗時刻の誤差区間（HOURGLASS_NTS_COARSE_EST / HOURGLASS_NTS_COARSE_ERR）を必須とし、
+// 検証できない場合は NTS-KE で失敗を返す。平文 NTP へのフォールバック経路は持たない。
+
+module hourglass.ntsq
+  targets server
+  trust none
+
+use hourglass.ntsclient.NtsReply;
+use hourglass.ntsclient.nts_client_new;
+use hourglass.ntsclient.nts_reply_code;
+use hourglass.ntsclient.nts_reply_kind;
+use hourglass.ntsclient.on_ntske_succeeded;
+use hourglass.ntsnet.nts_ask_once;
+use hourglass.ntsnet.ntske_exchange;
+use hourglass.tls_x509.new_coarse_clock;
+
+fn hex_nibble(c: Int) -> Int
+  intent "16 進 ASCII 1 文字を 0..15 にする（不正は -1）"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87;
+  }
+  return 0 - 1;
+}
+
+fn decode_hex(s: &String) -> Option<Bytes>
+  intent "16 進文字列を Bytes へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() % 2 != 0 {
+    return None;
+  }
+  let mut out = Bytes.with_capacity(b.byte_len() / 2);
+  let mut i = 0;
+  while i < b.byte_len() {
+    let hi = hex_nibble(b.get(i).unwrap_or(0));
+    let lo = hex_nibble(b.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    out.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(out);
+}
+
+fn env_int(name: String, default: Int) -> Int
+  intent "環境変数を整数として読む"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "NTS-KE と NTS 認証済み問い合わせを 1 回実行する"
+  requires none
+  ensures none
+  effects clock, env, net.client, random, task.spawn, task.suspend
+{
+  let mut ke_host = env.get(&"HOURGLASS_NTSKE_HOST").unwrap_or("");
+  if ke_host == "" {
+    ke_host = "127.0.0.1";
+  }
+  let ke_port = env_int("HOURGLASS_NTSKE_PORT", 5123);
+  let mut ke_name = env.get(&"HOURGLASS_NTSKE_NAME").unwrap_or("");
+  if ke_name == "" {
+    ke_name = ke_host.clone();
+  }
+  let mut allowed_host = env.get(&"HOURGLASS_NTS_ALLOWED_HOST").unwrap_or("");
+  if allowed_host == "" {
+    allowed_host = "127.0.0.1";
+  }
+  let mut ntp_conn_host = env.get(&"HOURGLASS_NTP_CONNECT_HOST").unwrap_or("");
+  if ntp_conn_host == "" {
+    ntp_conn_host = "127.0.0.1";
+  }
+  let default_ntp_port = env_int("HOURGLASS_NTP_PORT", 5123);
+  let ca_hex = env.get(&"HOURGLASS_NTS_CA_HEX").unwrap_or("");
+  let crl_hex = env.get(&"HOURGLASS_NTS_CRL_HEX").unwrap_or("");
+  let coarse_est = env_int("HOURGLASS_NTS_COARSE_EST", 0);
+  let coarse_err = env_int("HOURGLASS_NTS_COARSE_ERR", 60);
+
+  let mut anchors = List.new();
+  if ca_hex != "" {
+    match decode_hex(&ca_hex) {
+      Some(b) => {
+        anchors.push(b);
+      }
+      None => {
+        return 2000000000000901;
+      }
+    }
+  }
+  let mut crls = List.new();
+  if crl_hex != "" {
+    match decode_hex(&crl_hex) {
+      Some(b) => {
+        crls.push(b);
+      }
+      None => {
+        return 2000000000000902;
+      }
+    }
+  }
+  let mut allowed = List.new();
+  allowed.push(allowed_host.clone());
+  allowed.push(ke_name.clone());
+
+  let clk_opt = new_coarse_clock(coarse_est, coarse_err);
+  if ke_port < 1 || ke_port > 65535 || default_ntp_port < 1 || default_ntp_port > 65535 {
+    return 2000000000000903;
+  }
+
+  match ntske_exchange(&ke_host, ke_port, &ke_name, &allowed, &anchors, &crls, &clk_opt, default_ntp_port) {
+    Err(code) => {
+      return 2000000000000000 + code;
+    }
+    Ok((c2s, s2c, ke_res)) => {
+      let c0 = nts_client_new(ntp_conn_host.clone(), default_ntp_port);
+      let c1 = on_ntske_succeeded(&c0, &c2s, &s2c, &ke_res);
+      let (c2, rep) = nts_ask_once(&c1, &ntp_conn_host, c1.ntp_port, 3000, 1700000000, 1000000000);
+      let k = nts_reply_kind(&rep);
+      let rc = nts_reply_code(&rep);
+      return match rep {
+        NtsReply.Measured(m, li, st) => m.offset_ns + 0,
+        _ => 1000000000000000 + k * 100 + rc,
+      };
+    }
+  }
+}

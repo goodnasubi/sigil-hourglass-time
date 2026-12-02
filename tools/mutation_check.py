@@ -4,12 +4,14 @@
 使い方: tools/mutation_check.py <sigil の実行ファイル>
 """
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 
 STAGE2 = {"ntpnet.sigil", "ntpserver.sigil", "ntpclient.sigil", "ratelimit.sigil", "sources.sigil"}
+STAGE3 = {"aessiv.sigil", "tls_x509.sigil", "tls13.sigil", "ntske.sigil", "nts.sigil", "ntsclient.sigil", "ntsserver.sigil"}
 
 # (ファイル, 元の記述, 壊した記述, 守っている規則)
 MUTATIONS = [
@@ -65,12 +67,37 @@ MUTATIONS = [
     ("hourglass/sources.sigil", "if s.count == 1 {", "if s.count == 0 {", "1 源は劣化して採用"),
     ("hourglass/sources.sigil", "return 250000000;", "return 0;", "単一源の上乗せ"),
     ("hourglass/sources.sigil", "empty: s.empty || nlo > nhi,", "empty: s.empty,", "交差が空なら矛盾"),
+    # 第 3 段（試験は hourtest/ntstest.sigil）
+    ("hourglass/aessiv.sigil", "if !ct_eq(&v, &expected) {", "if false {", "AEAD_AES_SIV_CMAC_256 のタグ検証"),
+    ("hourglass/tls_x509.sigil", "if clk.lower_unix_secs < cert.not_before {", "if false {", "粗時刻の下端による notBefore 検証"),
+    ("hourglass/tls_x509.sigil", "if clk.upper_unix_secs > cert.not_after {", "if false {", "粗時刻の上端による notAfter 検証"),
+    ("hourglass/tls_x509.sigil", "if match_hostname(&san, &expected_host) {", "if true {", "証明書の SAN ホスト名検証"),
+    ("hourglass/tls_x509.sigil", "  if clock_opt.is_none() {\n    return Err(X509Error.ClockInitFailed);\n  }\n  let clk = clock_opt.clone().unwrap_or(CoarseClock { lower_unix_secs: 0, upper_unix_secs: 0 });\n  if clk.lower_unix_secs <= 0 || clk.upper_unix_secs < clk.lower_unix_secs {\n    return Err(X509Error.ClockInitFailed);\n  }", "  let clk = clock_opt.clone().unwrap_or(CoarseClock { lower_unix_secs: 1780272000, upper_unix_secs: 1780272000 });", "時計初期化失敗時は証明書検証を拒否"),
+    ("hourglass/tls_x509.sigil", "          return Err(X509Error.CertRevoked);", "          return Ok(0);", "CRL による失効証明書の拒否"),
+    ("hourglass/ntske.sigil", "if s.byte_len() == 0 || !is_allowed_host(&s, &allowed_hosts) {", "if s.byte_len() == 0 {", "NTS-KE の NTP サーバー指示を信頼範囲内に限定"),
+    ("hourglass/nts.sigil", "  if n == 48 {\n    return Err(NtsPacketError.PlaintextDowngrade);", "  if n == 47 {\n    return Err(NtsPacketError.PlaintextDowngrade);", "平文 NTPv4 応答の降格を拒否"),
+    ("hourglass/ntsclient.sigil", "if remaining_cookies < cookie_low_watermark() {", "if remaining_cookies <= cookie_low_watermark() {", "cookie 補充優先の境界（残り 4 個未満）"),
+    ("hourglass/ntsclient.sigil", "if next_b > ntske_backoff_max_s() {", "if next_b > ntske_backoff_max_s() + 1000 {", "NTS-KE 再接続バックオフの上限 3,600 秒"),
+    ("hourglass/ntsclient.sigil", "        NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_plaintext_downgrade())),", "        NtsPacketError.PlaintextDowngrade => (c.clone(), NtsReply.Rejected(nts_reason_bad_packet())),", "平文降格の理由コード"),
 ]
+
+
+def run_test(sigil, work, test, use_native):
+    if use_native:
+        exe = os.path.join(work, "mut_test_bin")
+        b = subprocess.run([sigil, "build", "--root", ".", test, "run", "-o", exe], cwd=work, capture_output=True, text=True, timeout=600)
+        if b.returncode != 0:
+            return "BUILD_ERR"
+        r = subprocess.run([exe], cwd=work, capture_output=True, text=True, timeout=600)
+    else:
+        r = subprocess.run([sigil, "run", "--root", ".", test, "run"], cwd=work, capture_output=True, text=True, timeout=600)
+    return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
 
 
 def main():
     sigil = os.path.abspath(sys.argv[1])
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sigil")
+    can_native = platform.system() == "Linux" and platform.machine() == "x86_64" and shutil.which("cc") is not None
     survived, applied = [], 0
     for f, a, b, why in MUTATIONS:
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,9 +108,16 @@ def main():
             if a not in s:
                 sys.exit("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (f, a))
             open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
-            test = "hourtest/nettest.sigil" if (os.path.basename(f) in STAGE2 or "量子化" in why) else "hourtest/coretest.sigil"
-            r = subprocess.run([sigil, "run", "--root", ".", test, "run"], cwd=work, capture_output=True, text=True, timeout=600)
-            out = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+            base = os.path.basename(f)
+            if base in STAGE3:
+                test = "hourtest/ntstest.sigil"
+                out = run_test(sigil, work, test, can_native)
+            elif base in STAGE2 or "量子化" in why:
+                test = "hourtest/nettest.sigil"
+                out = run_test(sigil, work, test, False)
+            else:
+                test = "hourtest/coretest.sigil"
+                out = run_test(sigil, work, test, False)
             applied += 1
             if out == "0":
                 survived.append((f, a, why))

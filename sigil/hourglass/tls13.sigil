@@ -680,8 +680,56 @@ pub fn client_build_hello(server_name: &String, client_random: &Bytes, eph_priv:
   return Ok((rec, ch_msg));
 }
 
-fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
-  intent "ServerHello 本体をパースし (cipher_suite, server_x25519_pub) を返す"
+fn is_all_zero(b: &Bytes) -> Bool
+  intent "バイト列がすべて 0 かどうかを定数時間風に判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut acc = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    acc = acc | b.get(i).unwrap_or(0);
+    i = i + 1;
+  }
+  return acc == 0;
+}
+
+fn int_list_contains(xs: &List<Int>, v: Int) -> Bool
+  intent "List<Int> に v が含まれるか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < xs.len() {
+    if xs.get(i).map(|x| x + 0).unwrap_or(0 - 1) == v {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn extract_ch_session_id(ch_msg: &Bytes) -> Result<Bytes, TlsError>
+  intent "ClientHello ハンドシェイクメッセージから legacy_session_id を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  // handshake header(4) + legacy_version(2) + random(32) + sid_len(1) = 39
+  if ch_msg.byte_len() < 39 {
+    return Err(TlsError.BadHandshake);
+  }
+  let sid_len = ch_msg.get(38).unwrap_or(0);
+  if sid_len > 32 || 39 + sid_len > ch_msg.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
+  return ch_msg.slice(39, 39 + sid_len).map_err(|e| TlsError.BadHandshake);
+}
+
+pub fn parse_server_hello(body: &Bytes, expected_sid: &Bytes) -> Result<(Int, Bytes), TlsError>
+  intent "ServerHello 本体をパースし (cipher_suite, server_x25519_pub) を返す（session_id echo・重複/未要求拡張を検証）"
   requires none
   ensures none
   effects none
@@ -694,10 +742,14 @@ fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
     return Err(TlsError.BadHandshake);
   }
   let sid_len = body.get(34).unwrap_or(0);
-  let mut p = 35 + sid_len;
-  if p + 5 > body.byte_len() {
+  if sid_len > 32 || 35 + sid_len + 5 > body.byte_len() {
     return Err(TlsError.BadHandshake);
   }
+  let echo_sid = body.slice(35, 35 + sid_len).map_err(|e| TlsError.BadHandshake)?;
+  if !bytes_eq(&echo_sid, &expected_sid) {
+    return Err(TlsError.BadHandshake);
+  }
+  let mut p = 35 + sid_len;
   let suite = u16_be(&body, p);
   if suite != 4865 && suite != 4866 && suite != 4867 {
     return Err(TlsError.UnsupportedSuite);
@@ -712,6 +764,7 @@ fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
     return Err(TlsError.BadHandshake);
   }
   let mut ver_ok = false;
+  let mut seen_ks = false;
   let mut peer_pub = Bytes.new();
   let end = p + ext_len;
   while p < end {
@@ -725,15 +778,25 @@ fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
       return Err(TlsError.BadHandshake);
     }
     if et == 43 {
+      if ver_ok {
+        return Err(TlsError.BadHandshake);
+      }
       if el != 2 || u16_be(&body, p) != 772 {
         return Err(TlsError.UnsupportedVersion);
       }
       ver_ok = true;
     } else if et == 51 {
+      if seen_ks {
+        return Err(TlsError.BadHandshake);
+      }
       if el != 36 || u16_be(&body, p) != 29 || u16_be(&body, p + 2) != 32 {
         return Err(TlsError.MissingKeyShare);
       }
       peer_pub = body.slice(p + 4, p + 36).map_err(|e| TlsError.BadHandshake)?;
+      seen_ks = true;
+    } else {
+      // クライアントが要求していない（または ServerHello に許されない）拡張を拒否
+      return Err(TlsError.BadHandshake);
     }
     p = p + el;
   }
@@ -746,8 +809,8 @@ fn parse_server_hello(body: &Bytes) -> Result<(Int, Bytes), TlsError>
   return Ok((suite, peer_pub));
 }
 
-fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
-  intent "EncryptedExtensions に ALPN ntske/1 が含まれることを確認する"
+pub fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
+  intent "EncryptedExtensions に ALPN ntske/1 が含まれ、重複拡張・未要求拡張がないことを確認する"
   requires none
   ensures none
   effects none
@@ -761,6 +824,7 @@ fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
   }
   let want = "ntske/1".as_bytes();
   let mut alpn_ok = false;
+  let mut seen_exts = List.new();
   let mut p = 2;
   let end = 2 + ext_len;
   while p < end {
@@ -773,6 +837,10 @@ fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
     if p + el > end {
       return Err(TlsError.BadHandshake);
     }
+    if int_list_contains(&seen_exts, et) {
+      return Err(TlsError.BadHandshake);
+    }
+    seen_exts.push(et);
     if et == 16 {
       if el < 4 {
         return Err(TlsError.BadAlpn);
@@ -790,6 +858,16 @@ fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
         return Err(TlsError.BadAlpn);
       }
       alpn_ok = true;
+    } else if et == 0 {
+      // server_name (0) は空ボディのみ許容
+      if el != 0 {
+        return Err(TlsError.BadHandshake);
+      }
+    } else if et == 10 {
+      // supported_groups (10) はクライアントが送信済みのため許容
+    } else {
+      // 要求していない拡張を拒否
+      return Err(TlsError.BadHandshake);
     }
     p = p + el;
   }
@@ -799,8 +877,8 @@ fn check_ee_alpn(body: &Bytes) -> Result<Int, TlsError>
   return Ok(0);
 }
 
-fn parse_certificate_msg(body: &Bytes) -> Result<List<Bytes>, TlsError>
-  intent "TLS 1.3 Certificate メッセージから DER 証明書一覧を取り出す"
+pub fn parse_certificate_msg(body: &Bytes) -> Result<List<Bytes>, TlsError>
+  intent "TLS 1.3 Certificate メッセージから DER 証明書一覧を取り出す（request_context は空必須）"
   requires none
   ensures none
   effects none
@@ -809,7 +887,10 @@ fn parse_certificate_msg(body: &Bytes) -> Result<List<Bytes>, TlsError>
     return Err(TlsError.BadHandshake);
   }
   let ctx_len = body.get(0).unwrap_or(0);
-  let mut p = 1 + ctx_len;
+  if ctx_len != 0 {
+    return Err(TlsError.BadHandshake);
+  }
+  let mut p = 1;
   if p + 3 > body.byte_len() {
     return Err(TlsError.BadHandshake);
   }
@@ -857,6 +938,7 @@ pub fn client_process_server_flight(ch_msg: &Bytes, eph_priv: &Bytes, server_byt
   ensures none
   effects none
 {
+  let expected_sid = extract_ch_session_id(&ch_msg)?;
   let mut pos = 0;
   // 1. ServerHello レコードを読む
   let (rt1, rb1, np1) = read_one_record(&server_bytes, pos)?;
@@ -872,12 +954,16 @@ pub fn client_process_server_flight(ch_msg: &Bytes, eph_priv: &Bytes, server_byt
     return Err(TlsError.BadHandshake);
   }
   let sh_body = rb1.slice(4, 4 + sh_len).map_err(|e| TlsError.BadHandshake)?;
-  let (suite, peer_pub_bytes) = parse_server_hello(&sh_body)?;
+  let (suite, peer_pub_bytes) = parse_server_hello(&sh_body, &expected_sid)?;
 
-  // X25519 共有秘密の計算
+  // X25519 共有秘密の計算（全 0 の共有秘密は RFC 7748 §6.1 / RFC 8446 §7.4.2 に従い拒否）
   let privk = X25519PrivateKey.from_secret(Secret.from_bytes(eph_priv.clone())).map_err(|e| TlsError.CryptoFailed)?;
   let pubk = X25519PublicKey.from_bytes(peer_pub_bytes).map_err(|e| TlsError.CryptoFailed)?;
   let shared = x25519_shared_secret(&privk, &pubk).map_err(|e| TlsError.CryptoFailed)?;
+  let shared_bytes = shared.expose();
+  if is_all_zero(&shared_bytes) {
+    return Err(TlsError.CryptoFailed);
+  }
 
   let mut transcript = Bytes.new();
   transcript.extend(&ch_msg);
@@ -887,7 +973,7 @@ pub fn client_process_server_flight(ch_msg: &Bytes, eph_priv: &Bytes, server_byt
   let early = hkdf_extract(suite, &zero_bytes(hlen), &zero_bytes(hlen));
   let empty_h = suite_hash(suite, &Bytes.new());
   let derived1 = derive_secret(suite, &early, &"derived", &empty_h);
-  let hs_secret = hkdf_extract(suite, &derived1, &shared.expose());
+  let hs_secret = hkdf_extract(suite, &derived1, &shared_bytes);
   let ch_sh_hash = suite_hash(suite, &transcript);
   let c_hs_traffic = derive_secret(suite, &hs_secret, &"c hs traffic", &ch_sh_hash);
   let s_hs_traffic = derive_secret(suite, &hs_secret, &"s hs traffic", &ch_sh_hash);
@@ -991,6 +1077,10 @@ pub fn client_process_server_flight(ch_msg: &Bytes, eph_priv: &Bytes, server_byt
       }
     }
   }
+  // Server Finished の後ろに同一ハンドシェイクレコード内の余剰データがあれば拒否する
+  if hs_pos != hs_buf.byte_len() {
+    return Err(TlsError.BadHandshake);
+  }
 
   // 3. Application keys & Exporter Master Secret
   let ch_sf_hash = suite_hash(suite, &transcript);
@@ -1031,7 +1121,7 @@ pub struct TlsServerDone {
   consumed_bytes: Int,
 }
 
-fn parse_client_hello(body: &Bytes) -> Result<(Bytes, Int, Bytes), TlsError>
+pub fn parse_client_hello(body: &Bytes) -> Result<(Bytes, Int, Bytes), TlsError>
   intent "ClientHello 本体をパースし (session_id, selected_suite, peer_x25519_pub) を返す。ALPN ntske/1 必須"
   requires none
   ensures none
@@ -1174,6 +1264,10 @@ pub fn server_process_client_hello(client_bytes: &Bytes, server_random: &Bytes, 
   let srv_pub = x25519_public_key(&privk).as_bytes();
   let peer_pub = X25519PublicKey.from_bytes(peer_pub_bytes).map_err(|e| TlsError.CryptoFailed)?;
   let shared = x25519_shared_secret(&privk, &peer_pub).map_err(|e| TlsError.CryptoFailed)?;
+  let shared_bytes = shared.expose();
+  if is_all_zero(&shared_bytes) {
+    return Err(TlsError.CryptoFailed);
+  }
 
   // ServerHello
   let mut sh_exts = Bytes.new();
@@ -1206,7 +1300,7 @@ pub fn server_process_client_hello(client_bytes: &Bytes, server_random: &Bytes, 
   let early = hkdf_extract(suite, &zero_bytes(hlen), &zero_bytes(hlen));
   let empty_h = suite_hash(suite, &Bytes.new());
   let derived1 = derive_secret(suite, &early, &"derived", &empty_h);
-  let hs_secret = hkdf_extract(suite, &derived1, &shared.expose());
+  let hs_secret = hkdf_extract(suite, &derived1, &shared_bytes);
   let ch_sh_hash = suite_hash(suite, &transcript);
   let c_hs_traffic = derive_secret(suite, &hs_secret, &"c hs traffic", &ch_sh_hash);
   let s_hs_traffic = derive_secret(suite, &hs_secret, &"s hs traffic", &ch_sh_hash);

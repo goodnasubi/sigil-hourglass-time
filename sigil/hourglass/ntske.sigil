@@ -458,8 +458,23 @@ pub fn make_cookie(ring: &CookieKeyRing, c2s: &Secret, s2c: &Secret, nonce16: &B
   return Ok(out);
 }
 
+fn open_cookie_with_key(k: &Secret, ads: &List<Bytes>, sealed: &Bytes) -> Result<(Secret, Secret), NtsKeError>
+  intent "指定したマスター鍵 1 つで NTS cookie の暗号文を復号・検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let pt = aes_siv_cmac_256_open(&k, &ads, &sealed).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  if pt.byte_len() != 68 || u16_be(&pt, 0) != aead_aes_siv_cmac_256_id() {
+    return Err(NtsKeError.CookieCryptoFailed);
+  }
+  let c2s = pt.slice(4, 36).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  let s2c = pt.slice(36, 68).map_err(|e| NtsKeError.CookieCryptoFailed)?;
+  return Ok((Secret.from_bytes(c2s), Secret.from_bytes(s2c)));
+}
+
 pub fn open_cookie(ring: &CookieKeyRing, cookie: &Bytes) -> Result<(Secret, Secret), NtsKeError>
-  intent "NTS cookie を復号・検証し (C2S 鍵, S2C 鍵) を返す"
+  intent "NTS cookie を復号・検証し (C2S 鍵, S2C 鍵) を返す（同一 key_id の世代交代時は current 失敗後に previous も試す）"
   requires none
   ensures none
   effects none
@@ -475,30 +490,23 @@ pub fn open_cookie(ring: &CookieKeyRing, cookie: &Bytes) -> Result<(Secret, Secr
   ads.push(kid_bytes);
   ads.push(nonce16);
 
-  let mut key_opt = None;
   if kid == ring.current.key_id {
-    key_opt = Some(Secret.from_bytes(ring.current.key.expose()));
-  } else {
-    match ring.previous {
-      Some(prev) => {
-        if kid == prev.key_id {
-          key_opt = Some(Secret.from_bytes(prev.key.expose()));
-        }
+    match open_cookie_with_key(&ring.current.key, &ads, &sealed) {
+      Ok(pair) => {
+        return Ok(pair);
       }
-      None => {}
+      Err(e) => {}
     }
   }
-  if key_opt.is_none() {
-    return Err(NtsKeError.CookieCryptoFailed);
+  match ring.previous {
+    Some(prev) => {
+      if kid == prev.key_id {
+        return open_cookie_with_key(&prev.key, &ads, &sealed);
+      }
+    }
+    None => {}
   }
-  let k = key_opt.unwrap_or(Secret.from_bytes(Bytes.new()));
-  let pt = aes_siv_cmac_256_open(&k, &ads, &sealed).map_err(|e| NtsKeError.CookieCryptoFailed)?;
-  if pt.byte_len() != 68 || u16_be(&pt, 0) != aead_aes_siv_cmac_256_id() {
-    return Err(NtsKeError.CookieCryptoFailed);
-  }
-  let c2s = pt.slice(4, 36).map_err(|e| NtsKeError.CookieCryptoFailed)?;
-  let s2c = pt.slice(36, 68).map_err(|e| NtsKeError.CookieCryptoFailed)?;
-  return Ok((Secret.from_bytes(c2s), Secret.from_bytes(s2c)));
+  return Err(NtsKeError.CookieCryptoFailed);
 }
 
 // ---- サーバー側 NTS-KE 要求処理 ----

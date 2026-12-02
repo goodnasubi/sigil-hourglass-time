@@ -114,6 +114,17 @@ MUTATIONS = [
     ("hourglass/ntsclient.sigil", "if code == \"DENY\" || code == \"RSTR\" {", "if code == \"DENY\" {", "P2-6: 認証済みの RSTR も無効にする"),
     ("hourglass/ntsclient.sigil", "  if c.disabled {\n    return Err(NtsClientError.Disabled);", "  if false {\n    return Err(NtsClientError.Disabled);", "P2-6: 無効にした時刻源へは要求を作らない"),
     ("hourglass/ntsclient.sigil", "with_interval(&next_c, 64, next_c.disabled)", "with_interval(&next_c, next_c.interval_s, next_c.disabled)", "P2-6: 有効な測定で間隔が 64 に戻る"),
+    # 第 5 段（P2-4・P2-7・P2-8。試験は hourtest/stage5test.sigil）
+    ("hourglass/tls_x509.sigil", "      if critical {\n        return Err(X509Error.UnsupportedCriticalExtension);\n      }", "      if false {\n        return Err(X509Error.UnsupportedCriticalExtension);\n      }", "第5段: P2-4 未知の critical 拡張を拒否する"),
+    ("hourglass/tls_x509.sigil", "    if oid_list_contains(&seen_oids, &oid) {\n      return Err(X509Error.DuplicateExtension);", "    if false {\n      return Err(X509Error.DuplicateExtension);", "第5段: P2-4 重複する拡張を拒否する"),
+    ("hourglass/tls_x509.sigil", "  if !leaf.has_key_usage || !leaf.ku_digital_sig {", "  if false {", "第5段: P2-4 リーフ証明書の keyUsage(digitalSignature) を要求する"),
+    ("hourglass/tls_x509.sigil", "  if !leaf.has_eku || !leaf.eku_server_auth {", "  if false {", "第5段: P2-4 リーフ証明書の EKU(serverAuth) を要求する"),
+    ("hourglass/tls_x509.sigil", "    } else if bytes_eq(&oid, &oid_name_constraints()) {\n      // 閉域の少数 CA 前提のため nameConstraints は非対応とし、存在すれば fail closed で拒否する\n      return Err(X509Error.UnsupportedCriticalExtension);", "    } else if bytes_eq(&oid, &oid_name_constraints()) {\n      // mutated: allow nameConstraints", "第5段: P2-4 nameConstraints を fail closed で拒否する"),
+    ("hourglass/tls_x509.sigil", "  if require_crl && !matched_crl {\n    return Err(X509Error.MissingCrl);", "  if false && !matched_crl {\n    return Err(X509Error.MissingCrl);", "第5段: P2-4 require_crl=true で CRL 不在を拒否する"),
+    ("hourglass/tls13.sigil", "  if !bytes_eq(&echo_sid, &expected_sid) {", "  if false {", "第5段: P2-7 ServerHello の legacy_session_id_echo を検証する"),
+    ("hourglass/tls13.sigil", "  if ctx_len != 0 {", "  if false {", "第5段: P2-7 Certificate の certificate_request_context を空に限定する"),
+    ("hourglass/tls13.sigil", "    } else {\n      // 要求していない拡張を拒否\n      return Err(TlsError.BadHandshake);\n    }", "    } else {\n      // mutated: ignore unsolicited extension\n    }", "第5段: P2-7 EncryptedExtensions の未要求拡張を拒否する"),
+    ("hourglass/secretfile.sigil", "      if new_id == ring.current.key_id && ct_eq(&new_key, &cur_bytes) {", "      if false {", "第5段: P2-8 同鍵の再読み込みでは世代交代しない"),
 ]
 
 
@@ -144,7 +155,10 @@ def main():
                 sys.exit("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (f, a))
             open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
             base = os.path.basename(f)
-            if base in STAGE4:
+            if why.startswith("第5段:"):
+                test = "hourtest/stage5test.sigil"
+                out = run_test(sigil, work, test, can_native)
+            elif base in STAGE4:
                 test = "hourtest/hosttest.sigil"
                 out = run_test(sigil, work, test, False)
             elif why.startswith("P2-"):

@@ -46,12 +46,17 @@ pub enum X509Error {
   BadCrl,
   ChainEmpty,
   ChainTooLong,
+  UnsupportedCriticalExtension,
+  DuplicateExtension,
+  InvalidKeyUsage,
+  PathLenExceeded,
+  MissingCrl,
 }
 
 pub fn x509_error_code(e: &X509Error) -> Int
   intent "X509Error の種別番号を返す"
   requires none
-  ensures 1 <= result && result <= 16
+  ensures 1 <= result && result <= 21
   effects none
 {
   return match e {
@@ -71,6 +76,11 @@ pub fn x509_error_code(e: &X509Error) -> Int
     X509Error.BadCrl => 14,
     X509Error.ChainEmpty => 15,
     X509Error.ChainTooLong => 16,
+    X509Error.UnsupportedCriticalExtension => 17,
+    X509Error.DuplicateExtension => 18,
+    X509Error.InvalidKeyUsage => 19,
+    X509Error.PathLenExceeded => 20,
+    X509Error.MissingCrl => 21,
   };
 }
 
@@ -84,12 +94,22 @@ pub struct ParsedCert {
   public_key: Bytes,
   sig_der: Bytes,
   is_ca: Bool,
+  path_len: Option<Int>,
+  has_key_usage: Bool,
+  ku_digital_sig: Bool,
+  ku_key_cert_sign: Bool,
+  has_eku: Bool,
+  eku_server_auth: Bool,
+  ski: Option<Bytes>,
+  aki: Option<Bytes>,
   san_names: List<String>,
 }
 
 pub struct ParsedCrl {
   tbs_raw: Bytes,
   issuer_der: Bytes,
+  this_update: Int,
+  next_update: Option<Int>,
   sig_der: Bytes,
   revoked_serials: List<Bytes>,
 }
@@ -268,6 +288,89 @@ fn oid_basic_constraints() -> Bytes
   return b;
 }
 
+fn oid_key_usage() -> Bytes
+  intent "keyUsage (2.5.29.15)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(15);
+  return b;
+}
+
+fn oid_ext_key_usage() -> Bytes
+  intent "extKeyUsage (2.5.29.37)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(37);
+  return b;
+}
+
+fn oid_eku_server_auth() -> Bytes
+  intent "id-kp-serverAuth (1.3.6.1.5.5.7.3.1)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(8);
+  b.push(43);
+  b.push(6);
+  b.push(1);
+  b.push(5);
+  b.push(5);
+  b.push(7);
+  b.push(3);
+  b.push(1);
+  return b;
+}
+
+fn oid_ski() -> Bytes
+  intent "subjectKeyIdentifier (2.5.29.14)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(14);
+  return b;
+}
+
+fn oid_aki() -> Bytes
+  intent "authorityKeyIdentifier (2.5.29.35)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(35);
+  return b;
+}
+
+fn oid_name_constraints() -> Bytes
+  intent "nameConstraints (2.5.29.30)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.with_capacity(3);
+  b.push(85);
+  b.push(29);
+  b.push(30);
+  return b;
+}
+
 fn check_ecdsa_sha256_alg(data: &Bytes, t: &Tlv) -> Result<Int, X509Error>
   intent "AlgorithmIdentifier が ecdsa-with-SHA256 であることを確認する"
   requires none
@@ -439,14 +542,75 @@ fn ipv4_to_string(b: &Bytes) -> String
   return out.to_string_utf8().unwrap_or("0.0.0.0");
 }
 
-fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>), X509Error>
-  intent "X.509 v3 拡張から basicConstraints (cA) と SAN (dNSName / iPAddress) を読む"
+struct ParsedExtensions {
+  is_ca: Bool,
+  path_len: Option<Int>,
+  has_key_usage: Bool,
+  ku_digital_sig: Bool,
+  ku_key_cert_sign: Bool,
+  has_eku: Bool,
+  eku_server_auth: Bool,
+  ski: Option<Bytes>,
+  aki: Option<Bytes>,
+  san_names: List<String>,
+}
+
+fn empty_extensions() -> ParsedExtensions
+  intent "空の ParsedExtensions を返す"
   requires none
   ensures none
   effects none
 {
-  let mut is_ca = false;
-  let mut sans = List.new();
+  return ParsedExtensions { is_ca: false, path_len: None, has_key_usage: false, ku_digital_sig: false, ku_key_cert_sign: false, has_eku: false, eku_server_auth: false, ski: None, aki: None, san_names: List.new() };
+}
+
+fn parse_nonneg_der_int(data: &Bytes, t: &Tlv) -> Result<Int, X509Error>
+  intent "DER INTEGER（非負・最大 4 バイト）を Int として読む"
+  requires none
+  ensures none
+  effects none
+{
+  if t.tag != 2 || t.end <= t.content_start || t.end - t.content_start > 4 {
+    return Err(X509Error.Asn1Error);
+  }
+  let b0 = data.get(t.content_start).unwrap_or(0);
+  if (b0 & 128) != 0 {
+    return Err(X509Error.Asn1Error);
+  }
+  let mut v = 0;
+  let mut p = t.content_start;
+  while p < t.end {
+    v = v * 256 + data.get(p).unwrap_or(0);
+    p = p + 1;
+  }
+  return Ok(v);
+}
+
+fn oid_list_contains(oids: &List<Bytes>, target: &Bytes) -> Bool
+  intent "OID 一覧に target が含まれるか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < oids.len() {
+    let o = oids.get(i).map(|x| x.clone()).unwrap_or(Bytes.new());
+    if bytes_eq(&o, &target) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<ParsedExtensions, X509Error>
+  intent "X.509 v3 拡張を読み、重複拡張・未知の critical 拡張・非対応の nameConstraints を拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut res = empty_extensions();
+  let mut seen_oids = List.new();
   let seq_t = read_tlv(&data, ext_wrap.content_start, ext_wrap.end)?;
   if seq_t.tag != 48 || seq_t.end != ext_wrap.end {
     return Err(X509Error.Asn1Error);
@@ -467,6 +631,22 @@ fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>)
       return Err(X509Error.Asn1Error);
     }
     let oid = slice_bytes(&data, oid_t.content_start, oid_t.end)?;
+    if oid_list_contains(&seen_oids, &oid) {
+      return Err(X509Error.DuplicateExtension);
+    }
+    seen_oids.push(oid.clone());
+
+    let mut critical = false;
+    if fields.len() == 3 {
+      let crit_t = fields.get(1).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+      if crit_t.tag != 1 || crit_t.end - crit_t.content_start != 1 {
+        return Err(X509Error.Asn1Error);
+      }
+      if data.get(crit_t.content_start).unwrap_or(0) != 0 {
+        critical = true;
+      }
+    }
+
     let val_idx = fields.len() - 1;
     let val_t = fields.get(val_idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
     if val_t.tag != 4 {
@@ -474,21 +654,28 @@ fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>)
     }
     if bytes_eq(&oid, &oid_basic_constraints()) {
       let bc_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
-      if bc_seq.tag != 48 {
+      if bc_seq.tag != 48 || bc_seq.end != val_t.end {
         return Err(X509Error.Asn1Error);
       }
       let bc_kids = read_children(&data, bc_seq.content_start, bc_seq.end)?;
+      let mut b_idx = 0;
       if bc_kids.len() >= 1 {
         let first = bc_kids.get(0).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
         if first.tag == 1 && first.end - first.content_start == 1 {
           if data.get(first.content_start).unwrap_or(0) != 0 {
-            is_ca = true;
+            res.is_ca = true;
           }
+          b_idx = 1;
         }
+      }
+      if b_idx < bc_kids.len() {
+        let pl_t = bc_kids.get(b_idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        let pl = parse_nonneg_der_int(&data, &pl_t)?;
+        res.path_len = Some(pl);
       }
     } else if bytes_eq(&oid, &oid_san()) {
       let san_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
-      if san_seq.tag != 48 {
+      if san_seq.tag != 48 || san_seq.end != val_t.end {
         return Err(X509Error.Asn1Error);
       }
       let names = read_children(&data, san_seq.content_start, san_seq.end)?;
@@ -500,7 +687,7 @@ fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>)
           let nb = slice_bytes(&data, nt.content_start, nt.end)?;
           match nb.to_string_utf8() {
             Ok(s) => {
-              sans.push(s);
+              res.san_names.push(s);
             }
             Err(e) => {
               return Err(X509Error.Asn1Error);
@@ -509,14 +696,73 @@ fn parse_extensions(data: &Bytes, ext_wrap: &Tlv) -> Result<(Bool, List<String>)
         } else if nt.tag == 135 && nt.end - nt.content_start == 4 {
           // iPAddress (IPv4)
           let ipb = slice_bytes(&data, nt.content_start, nt.end)?;
-          sans.push(ipv4_to_string(&ipb));
+          res.san_names.push(ipv4_to_string(&ipb));
         }
         j = j + 1;
+      }
+    } else if bytes_eq(&oid, &oid_key_usage()) {
+      let ku_t = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if ku_t.tag != 3 || ku_t.end != val_t.end || ku_t.end - ku_t.content_start < 2 {
+        return Err(X509Error.Asn1Error);
+      }
+      let unused = data.get(ku_t.content_start).unwrap_or(8);
+      if unused > 7 {
+        return Err(X509Error.Asn1Error);
+      }
+      let b0 = data.get(ku_t.content_start + 1).unwrap_or(0);
+      res.has_key_usage = true;
+      res.ku_digital_sig = (b0 & 128) != 0;
+      res.ku_key_cert_sign = (b0 & 4) != 0;
+    } else if bytes_eq(&oid, &oid_ext_key_usage()) {
+      let eku_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if eku_seq.tag != 48 || eku_seq.end != val_t.end {
+        return Err(X509Error.Asn1Error);
+      }
+      let eku_kids = read_children(&data, eku_seq.content_start, eku_seq.end)?;
+      res.has_eku = true;
+      let mut e_i = 0;
+      while e_i < eku_kids.len() {
+        let ek = eku_kids.get(e_i).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if ek.tag != 6 {
+          return Err(X509Error.Asn1Error);
+        }
+        let eoid = slice_bytes(&data, ek.content_start, ek.end)?;
+        if bytes_eq(&eoid, &oid_eku_server_auth()) {
+          res.eku_server_auth = true;
+        }
+        e_i = e_i + 1;
+      }
+    } else if bytes_eq(&oid, &oid_ski()) {
+      let ski_t = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if ski_t.tag != 4 || ski_t.end != val_t.end || ski_t.end == ski_t.content_start {
+        return Err(X509Error.Asn1Error);
+      }
+      res.ski = Some(slice_bytes(&data, ski_t.content_start, ski_t.end)?);
+    } else if bytes_eq(&oid, &oid_aki()) {
+      let aki_seq = read_tlv(&data, val_t.content_start, val_t.end)?;
+      if aki_seq.tag != 48 || aki_seq.end != val_t.end {
+        return Err(X509Error.Asn1Error);
+      }
+      let aki_kids = read_children(&data, aki_seq.content_start, aki_seq.end)?;
+      let mut a_i = 0;
+      while a_i < aki_kids.len() {
+        let ak = aki_kids.get(a_i).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+        if ak.tag == 128 && ak.end > ak.content_start {
+          res.aki = Some(slice_bytes(&data, ak.content_start, ak.end)?);
+        }
+        a_i = a_i + 1;
+      }
+    } else if bytes_eq(&oid, &oid_name_constraints()) {
+      // 閉域の少数 CA 前提のため nameConstraints は非対応とし、存在すれば fail closed で拒否する
+      return Err(X509Error.UnsupportedCriticalExtension);
+    } else {
+      if critical {
+        return Err(X509Error.UnsupportedCriticalExtension);
       }
     }
     i = i + 1;
   }
-  return Ok((is_ca, sans));
+  return Ok(res);
 }
 
 pub fn parse_cert(der: &Bytes) -> Result<ParsedCert, X509Error>
@@ -633,20 +879,17 @@ pub fn parse_cert(der: &Bytes) -> Result<ParsedCert, X509Error>
   }
   let public_key = slice_bytes(&der, pk_t.content_start + 1, pk_t.end)?;
 
-  let mut is_ca = false;
-  let mut san_names = List.new();
+  let mut ext_res = empty_extensions();
   let mut idx = 7;
   while idx < tbs_kids.len() {
     let cur = tbs_kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
     if cur.tag == 163 {
-      let (ca, sans) = parse_extensions(&der, &cur)?;
-      is_ca = ca;
-      san_names = sans;
+      ext_res = parse_extensions(&der, &cur)?;
     }
     idx = idx + 1;
   }
 
-  return Ok(ParsedCert { tbs_raw: tbs_raw, serial: serial, issuer_der: issuer_der, subject_der: subject_der, not_before: not_before, not_after: not_after, public_key: public_key, sig_der: sig_der, is_ca: is_ca, san_names: san_names });
+  return Ok(ParsedCert { tbs_raw: tbs_raw, serial: serial, issuer_der: issuer_der, subject_der: subject_der, not_before: not_before, not_after: not_after, public_key: public_key, sig_der: sig_der, is_ca: ext_res.is_ca, path_len: ext_res.path_len, has_key_usage: ext_res.has_key_usage, ku_digital_sig: ext_res.ku_digital_sig, ku_key_cert_sign: ext_res.ku_key_cert_sign, has_eku: ext_res.has_eku, eku_server_auth: ext_res.eku_server_auth, ski: ext_res.ski, aki: ext_res.aki, san_names: ext_res.san_names });
 }
 
 // X.509 v2 CRL パース（RFC 5280 §5.1）
@@ -699,12 +942,19 @@ pub fn parse_crl(der: &Bytes) -> Result<ParsedCrl, X509Error>
     return Err(X509Error.BadCrl);
   }
   let issuer_der = slice_bytes(&der, issuer_t.start, issuer_t.end).map_err(|e| X509Error.BadCrl)?;
-  // thisUpdate をスキップ
+  let this_u_t = kids.get(idx + 2).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
+  let this_update = parse_asn1_time(&der, &this_u_t).map_err(|e| X509Error.BadCrl)?;
   idx = idx + 3;
-  // 任意で nextUpdate (UTCTime or GeneralizedTime) をスキップ
+  // 任意で nextUpdate (UTCTime or GeneralizedTime) を読む
+  let mut next_update = None;
   if idx < kids.len() {
     let maybe_next = kids.get(idx).map(|x| x.clone()).unwrap_or(Tlv { tag: 0, start: 0, content_start: 0, end: 0 });
     if maybe_next.tag == 23 || maybe_next.tag == 24 {
+      let nu = parse_asn1_time(&der, &maybe_next).map_err(|e| X509Error.BadCrl)?;
+      if nu < this_update {
+        return Err(X509Error.BadCrl);
+      }
+      next_update = Some(nu);
       idx = idx + 1;
     }
   }
@@ -732,7 +982,7 @@ pub fn parse_crl(der: &Bytes) -> Result<ParsedCrl, X509Error>
       }
     }
   }
-  return Ok(ParsedCrl { tbs_raw: tbs_raw, issuer_der: issuer_der, sig_der: sig_der, revoked_serials: revoked });
+  return Ok(ParsedCrl { tbs_raw: tbs_raw, issuer_der: issuer_der, this_update: this_update, next_update: next_update, sig_der: sig_der, revoked_serials: revoked });
 }
 
 // ---- SAN ホスト名照合 ----
@@ -833,17 +1083,48 @@ fn verify_sig_p256(issuer_pub: &Bytes, tbs: &Bytes, sig_der: &Bytes) -> Result<I
   return Ok(0);
 }
 
-fn check_not_revoked(cert: &ParsedCert, issuer: &ParsedCert, crls: &List<ParsedCrl>) -> Result<Int, X509Error>
-  intent "発行者の検証済み CRL に証明書のシリアル番号が含まれていないことを確認する"
+fn empty_crl() -> ParsedCrl
+  intent "ダミーの ParsedCrl を返す"
   requires none
   ensures none
   effects none
 {
+  return ParsedCrl { tbs_raw: Bytes.new(), issuer_der: Bytes.new(), this_update: 0, next_update: None, sig_der: Bytes.new(), revoked_serials: List.new() };
+}
+
+fn empty_cert() -> ParsedCert
+  intent "ダミーの ParsedCert を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return ParsedCert { tbs_raw: Bytes.new(), serial: Bytes.new(), issuer_der: Bytes.new(), subject_der: Bytes.new(), not_before: 0, not_after: 0, public_key: Bytes.new(), sig_der: Bytes.new(), is_ca: false, path_len: None, has_key_usage: false, ku_digital_sig: false, ku_key_cert_sign: false, has_eku: false, eku_server_auth: false, ski: None, aki: None, san_names: List.new() };
+}
+
+fn check_not_revoked(cert: &ParsedCert, issuer: &ParsedCert, crls: &List<ParsedCrl>, clk: &CoarseClock, require_crl: Bool) -> Result<Int, X509Error>
+  intent "発行者の検証済みかつ有効期間内の CRL に証明書のシリアル番号が含まれていないことを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut matched_crl = false;
   let mut i = 0;
   while i < crls.len() {
-    let crl = crls.get(i).map(|x| x.clone()).unwrap_or(ParsedCrl { tbs_raw: Bytes.new(), issuer_der: Bytes.new(), sig_der: Bytes.new(), revoked_serials: List.new() });
+    let crl = crls.get(i).map(|x| x.clone()).unwrap_or(empty_crl());
     if bytes_eq(&crl.issuer_der, &issuer.subject_der) {
       verify_sig_p256(&issuer.public_key, &crl.tbs_raw, &crl.sig_der).map_err(|e| X509Error.BadCrl)?;
+      if clk.lower_unix_secs < crl.this_update {
+        return Err(X509Error.BadCrl);
+      }
+      match crl.next_update {
+        Some(nu) => {
+          if clk.upper_unix_secs > nu {
+            return Err(X509Error.BadCrl);
+          }
+        }
+        None => {}
+      }
+      matched_crl = true;
       let mut j = 0;
       while j < crl.revoked_serials.len() {
         let rev = crl.revoked_serials.get(j).map(|x| x.clone()).unwrap_or(Bytes.new());
@@ -855,30 +1136,99 @@ fn check_not_revoked(cert: &ParsedCert, issuer: &ParsedCert, crls: &List<ParsedC
     }
     i = i + 1;
   }
+  if require_crl && !matched_crl {
+    return Err(X509Error.MissingCrl);
+  }
   return Ok(0);
 }
 
-fn find_anchor(anchors: &List<ParsedCert>, issuer_der: &Bytes) -> Option<ParsedCert>
-  intent "信頼アンカー一覧から subject_der が一致する CA を探す"
+fn aki_matches_ski(cert: &ParsedCert, issuer: &ParsedCert) -> Bool
+  intent "cert に AKI、issuer に SKI の両方がある場合は一致を要求する"
   requires none
   ensures none
   effects none
 {
+  return match cert.aki {
+    Some(a) => match issuer.ski {
+      Some(s) => bytes_eq(&a, &s),
+      None => true,
+    },
+    None => true,
+  };
+}
+
+fn check_ca_constraints(ca: &ParsedCert, intermediate_cas: Int) -> Result<Int, X509Error>
+  intent "CA 証明書の basicConstraints (cA・pathLen) と keyUsage (keyCertSign) を検証する"
+  requires intermediate_cas >= 0
+  ensures none
+  effects none
+{
+  if !ca.is_ca {
+    return Err(X509Error.NotCa);
+  }
+  if ca.has_key_usage && !ca.ku_key_cert_sign {
+    return Err(X509Error.InvalidKeyUsage);
+  }
+  match ca.path_len {
+    Some(pl) => {
+      if intermediate_cas > pl {
+        return Err(X509Error.PathLenExceeded);
+      }
+    }
+    None => {}
+  }
+  return Ok(0);
+}
+
+fn try_verify_against_anchors(cert: &ParsedCert, anchors: &List<ParsedCert>, crls: &List<ParsedCrl>, clk: &CoarseClock, intermediate_cas: Int, require_crl: Bool) -> Result<Bool, X509Error>
+  intent "信頼アンカー一覧から DN・AKI/SKI・CA 制約・有効期間・署名がすべて通るアンカーを探す"
+  requires intermediate_cas >= 0
+  ensures none
+  effects none
+{
+  let mut saw_dn_match = false;
+  let mut last_err = X509Error.UntrustedIssuer;
   let mut i = 0;
   while i < anchors.len() {
-    let a = anchors.get(i).map(|x| x.clone()).unwrap_or(ParsedCert { tbs_raw: Bytes.new(), serial: Bytes.new(), issuer_der: Bytes.new(), subject_der: Bytes.new(), not_before: 0, not_after: 0, public_key: Bytes.new(), sig_der: Bytes.new(), is_ca: false, san_names: List.new() });
-    if bytes_eq(&a.subject_der, &issuer_der) {
-      return Some(a);
+    let anchor = anchors.get(i).map(|x| x.clone()).unwrap_or(empty_cert());
+    if bytes_eq(&anchor.subject_der, &cert.issuer_der) && aki_matches_ski(&cert, &anchor) {
+      saw_dn_match = true;
+      match check_ca_constraints(&anchor, intermediate_cas) {
+        Err(e) => {
+          last_err = e;
+        }
+        Ok(u1) => {
+          match check_validity_coarse(&anchor, &clk) {
+            Err(e) => {
+              last_err = e;
+            }
+            Ok(u2) => {
+              match verify_sig_p256(&anchor.public_key, &cert.tbs_raw, &cert.sig_der) {
+                Err(e) => {
+                  last_err = e;
+                }
+                Ok(u3) => {
+                  check_not_revoked(&cert, &anchor, &crls, &clk, require_crl)?;
+                  return Ok(true);
+                }
+              }
+            }
+          }
+        }
+      }
     }
     i = i + 1;
   }
-  return None;
+  if saw_dn_match {
+    return Err(last_err);
+  }
+  return Ok(false);
 }
 
-// 証明書チェーン全体を検証し、成功すればリーフ証明書を返す。
+// 証明書チェーン全体をポリシー付きで検証し、成功すればリーフ証明書を返す。
 // 粗時刻が None の場合は ClockInitFailed で必ず拒否する（時刻検証を省く経路は設けない）。
-pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Bytes>, crl_ders: &List<Bytes>, expected_host: &String, clock_opt: &Option<CoarseClock>) -> Result<ParsedCert, X509Error>
-  intent "信頼アンカー・設定名・粗時刻誤差区間・CRL 失効に対して証明書チェーンを検証する"
+pub fn verify_cert_chain_with_policy(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Bytes>, crl_ders: &List<Bytes>, expected_host: &String, clock_opt: &Option<CoarseClock>, require_crl: Bool) -> Result<ParsedCert, X509Error>
+  intent "信頼アンカー・設定名・粗時刻誤差区間・keyUsage/EKU・pathLen・CRL（任意または必須）に対して証明書チェーンを検証する"
   requires none
   ensures none
   effects none
@@ -918,7 +1268,15 @@ pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Byte
     c_i = c_i + 1;
   }
 
-  let leaf = chain.get(0).map(|x| x.clone()).unwrap_or(ParsedCert { tbs_raw: Bytes.new(), serial: Bytes.new(), issuer_der: Bytes.new(), subject_der: Bytes.new(), not_before: 0, not_after: 0, public_key: Bytes.new(), sig_der: Bytes.new(), is_ca: false, san_names: List.new() });
+  let leaf = chain.get(0).map(|x| x.clone()).unwrap_or(empty_cert());
+  // リーフ証明書の用途検証: keyUsage (digitalSignature) と EKU (serverAuth) を要求する
+  if !leaf.has_key_usage || !leaf.ku_digital_sig {
+    return Err(X509Error.InvalidKeyUsage);
+  }
+  if !leaf.has_eku || !leaf.eku_server_auth {
+    return Err(X509Error.InvalidKeyUsage);
+  }
+
   // リーフの SAN と設定名の一致を確認
   let mut host_ok = false;
   let mut s_i = 0;
@@ -934,35 +1292,30 @@ pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Byte
   }
 
   // チェーンを順に検証し、信頼アンカーへ接続する
+  // RFC 5280 §4.2.1.9 に従い、pathLenConstraint の中間 CA 数には自己発行証明書（subject == issuer）を含めない。
   let mut cur_idx = 0;
+  let mut non_self_issued_cas = 0;
   let mut trusted = false;
   while cur_idx < chain.len() && !trusted {
     let cert = chain.get(cur_idx).map(|x| x.clone()).unwrap_or(leaf.clone());
     check_validity_coarse(&cert, &clk)?;
-    // まず信頼アンカーに発行者がいるか確認
-    match find_anchor(&anchors, &cert.issuer_der) {
-      Some(anchor) => {
-        if !anchor.is_ca {
-          return Err(X509Error.NotCa);
-        }
-        check_validity_coarse(&anchor, &clk)?;
-        verify_sig_p256(&anchor.public_key, &cert.tbs_raw, &cert.sig_der)?;
-        check_not_revoked(&cert, &anchor, &crls)?;
-        trusted = true;
+    // まず信頼アンカーに発行者がいるか確認（AKI/SKI 照合 + 署名検証まで通る候補を選ぶ）
+    let matched_anchor = try_verify_against_anchors(&cert, &anchors, &crls, &clk, non_self_issued_cas, require_crl)?;
+    if matched_anchor {
+      trusted = true;
+    } else {
+      if cur_idx + 1 >= chain.len() {
+        return Err(X509Error.UntrustedIssuer);
       }
-      None => {
-        if cur_idx + 1 >= chain.len() {
-          return Err(X509Error.UntrustedIssuer);
-        }
-        let issuer = chain.get(cur_idx + 1).map(|x| x.clone()).unwrap_or(leaf.clone());
-        if !issuer.is_ca {
-          return Err(X509Error.NotCa);
-        }
-        if !bytes_eq(&cert.issuer_der, &issuer.subject_der) {
-          return Err(X509Error.UntrustedIssuer);
-        }
-        verify_sig_p256(&issuer.public_key, &cert.tbs_raw, &cert.sig_der)?;
-        check_not_revoked(&cert, &issuer, &crls)?;
+      let issuer = chain.get(cur_idx + 1).map(|x| x.clone()).unwrap_or(leaf.clone());
+      check_ca_constraints(&issuer, non_self_issued_cas)?;
+      if !bytes_eq(&cert.issuer_der, &issuer.subject_der) || !aki_matches_ski(&cert, &issuer) {
+        return Err(X509Error.UntrustedIssuer);
+      }
+      verify_sig_p256(&issuer.public_key, &cert.tbs_raw, &cert.sig_der)?;
+      check_not_revoked(&cert, &issuer, &crls, &clk, require_crl)?;
+      if !bytes_eq(&issuer.subject_der, &issuer.issuer_der) {
+        non_self_issued_cas = non_self_issued_cas + 1;
       }
     }
     cur_idx = cur_idx + 1;
@@ -971,4 +1324,14 @@ pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Byte
     return Err(X509Error.UntrustedIssuer);
   }
   return Ok(leaf);
+}
+
+// 証明書チェーン全体を検証し、成功すればリーフ証明書を返す（CRL が渡された場合は厳密に検証し、CRL 不在は任意）。
+pub fn verify_cert_chain(chain_ders: &List<Bytes>, trust_anchor_ders: &List<Bytes>, crl_ders: &List<Bytes>, expected_host: &String, clock_opt: &Option<CoarseClock>) -> Result<ParsedCert, X509Error>
+  intent "信頼アンカー・設定名・粗時刻誤差区間・CRL 失効に対して証明書チェーンを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  return verify_cert_chain_with_policy(&chain_ders, &trust_anchor_ders, &crl_ders, &expected_host, &clock_opt, false);
 }

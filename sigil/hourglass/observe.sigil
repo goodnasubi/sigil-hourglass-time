@@ -370,6 +370,27 @@ fn measured(o: &Observer, offset: Int, bound: Int, ts: &String) -> Observation
   return Observation { next: Observer { state: o.state, good_streak: streak }, log: "", offset_ns: Some(offset), bound_ns: Some(bound), trusted: o.state == 2 };
 }
 
+// 観測の結果のログの前に、別の遷移のログ（例: 読み取りで検出した不連続の ERROR）を付ける。両方あれば改行でつなぐ（NDJSON の 2 行）。
+pub fn prepend_log(ob: &Observation, first: &String) -> Observation
+  intent "観測の結果のログの前に別のログを付けた複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut line = ob.log.clone();
+  if first.byte_len() > 0 {
+    if ob.log.byte_len() > 0 {
+      let mut b = first.as_bytes();
+      b.push(10);
+      b.extend(&ob.log.as_bytes());
+      line = b.to_string_utf8().unwrap_or("");
+    } else {
+      line = first.clone();
+    }
+  }
+  return Observation { next: ob.next.clone(), log: line, offset_ns: ob.offset_ns.clone(), bound_ns: ob.bound_ns.clone(), trusted: ob.trusted };
+}
+
 fn gauge_line(ts: &String, name: String, value: String) -> String
   intent "ゲージ 1 つの NDJSON の 1 行（ADR 0067 決定 3 の形）"
   requires none

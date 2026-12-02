@@ -12,6 +12,7 @@ use hourglass.observe.Observation;
 use hourglass.observe.Observer;
 use hourglass.observe.observe;
 use hourglass.observe.observer_new;
+use hourglass.observe.prepend_log;
 use hourglass.observe.trusted;
 use hourglass.state.Clock;
 use hourglass.state.Event;
@@ -49,11 +50,11 @@ pub fn start(b: &Boot) -> Boot
   return Boot { started: true, clock: new_clock(), observer: observer_new() };
 }
 
-// 読み取りのたびに、時計の `tick` の結果を保持して返す（単調時計の後退を、次の読み取りで検出するため）。呼び出し側は、返った Boot を次の読み取りに渡す。
-// 読み取りで時計が未同期に落ちた（単調時計の後退・ホールドオーバーの上限）ときは、観測器の信頼も取り消す（ERROR）ので、
-// 回復は有効な測定が 3 回連続するまで供給を再開しない。3 つ目の値は、そのときの ERROR のログ 1 行（なければ空）。
-pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int, ts: &String) -> (Boot, Supply, String)
-  intent "時計を tick して保持し、検証用の時刻の供給を返す（状態を保存する読み取り。不連続を観測器へ伝える）"
+// 単調時計の後退・ホールドオーバーの上限で、時計が `tick` により未同期に落ちたときは、観測器の信頼も取り消す（ERROR）。
+// 回復は、信頼の取り消し（on_revoked）と同じく、有効な測定が 3 回連続するまで供給を再開しない。
+// 読み取り（read）と、事象の入口（on_lost・on_measurement）のすべてが、この処理を最初に通る。2 つ目の値は ERROR のログ 1 行（なければ空）。
+fn settle(b: &Boot, mono_now: Int, ts: &String) -> (Boot, String)
+  intent "時計を tick し、未同期に落ちたら観測器の信頼も取り消す"
   requires none
   ensures none
   effects none
@@ -66,7 +67,18 @@ pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int, ts: &String) -> (Boot, 
     ob = o.next.clone();
     log = o.log.clone();
   }
-  let nb = Boot { started: b.started, clock: ticked, observer: ob };
+  return (Boot { started: b.started, clock: ticked, observer: ob }, log);
+}
+
+// 読み取りのたびに、時計の `tick` の結果を保持して返す（単調時計の後退を、次の読み取りで検出するため）。呼び出し側は、返った Boot を次の読み取りに渡す。
+// 3 つ目の値は、そのときの ERROR のログ 1 行（なければ空）。
+pub fn read(b: &Boot, mono_now: Int, read_error_ns: Int, ts: &String) -> (Boot, Supply, String)
+  intent "時計を tick して保持し、検証用の時刻の供給を返す（状態を保存する読み取り。不連続を観測器へ伝える）"
+  requires none
+  ensures none
+  effects none
+{
+  let (nb, log) = settle(&b, mono_now, &ts);
   let s = gated_supply(&nb, mono_now, read_error_ns);
   return (nb, s, log);
 }
@@ -121,15 +133,16 @@ pub fn not_ready_reason(b: &Boot, mono_now: Int, read_error_ns: Int) -> Int
 
 // 認証済みの有効な測定を受ける: 時計（同期）と観測器の両方を更新する。utc_ns は推定 UTC（測定時点）、osc は発振器の誤差の上限（不明なら None）。
 pub fn on_measurement(b: &Boot, offset_ns: Int, bound_ns: Int, utc_ns: Int, osc: Option<Int>, mono_now: Int, ts: &String) -> (Boot, Observation)
-  intent "有効な測定で、時計と観測器を更新する"
+  intent "有効な測定で、時計と観測器を更新する（先に不連続を検出し、観測器へ伝える）"
   requires none
   ensures none
   effects none
 {
-  let ck = apply(&b.clock, &Event.Measured(utc_ns, bound_ns, osc), mono_now);
-  let ob = observe(&b.observer, &Obs.Measured(offset_ns, bound_ns), &ts);
-  let nb = Boot { started: b.started, clock: ck, observer: ob.next.clone() };
-  return (nb, ob);
+  let (s, log) = settle(&b, mono_now, &ts);
+  let ck = apply(&s.clock, &Event.Measured(utc_ns, bound_ns, osc), mono_now);
+  let ob = observe(&s.observer, &Obs.Measured(offset_ns, bound_ns), &ts);
+  let nb = Boot { started: s.started, clock: ck, observer: ob.next.clone() };
+  return (nb, prepend_log(&ob, &log));
 }
 
 // 信頼の取り消し（認証の失敗・時刻源の信頼の喪失・時計の不連続）: 時計は未同期に、観測器は ERROR に。
@@ -145,12 +158,13 @@ pub fn on_revoked(b: &Boot, mono_now: Int, ts: &String) -> (Boot, Observation)
   return (nb, ob);
 }
 
-// 取得の途絶え: 時計はホールドオーバーへ（観測器は変えない。誤差上限が増えて 500 ms を超えたら supply が止める）。
-pub fn on_lost(b: &Boot, mono_now: Int) -> Boot
-  intent "取得の途絶え（ホールドオーバーへ）"
+// 取得の途絶え: 時計はホールドオーバーへ（誤差上限が増えて 500 ms を超えたら supply が止める）。先に不連続を検出し、観測器へ伝える。2 つ目の値は ERROR のログ 1 行（なければ空）。
+pub fn on_lost(b: &Boot, mono_now: Int, ts: &String) -> (Boot, String)
+  intent "取得の途絶え（ホールドオーバーへ。先に不連続を検出する）"
   requires none
   ensures none
   effects none
 {
-  return Boot { started: b.started, clock: apply(&b.clock, &Event.Lost, mono_now), observer: b.observer.clone() };
+  let (s, log) = settle(&b, mono_now, &ts);
+  return (Boot { started: s.started, clock: apply(&s.clock, &Event.Lost, mono_now), observer: s.observer.clone() }, log);
 }

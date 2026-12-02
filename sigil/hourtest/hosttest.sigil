@@ -543,6 +543,21 @@ pub fn group5b() -> Int
   if o4.trusted || process_state(&b4, m0 + 20 * sec(), 0) != 1 {
     return 525;
   }
+  // 事象の入口でも、後退を検出して観測器へ伝える: 110 秒で読み（保持）、105 秒で on_lost → ERROR のログ。その後の 150 ms・450 ms の測定でも供給しない。
+  let (c2, cs2, cl2) = read(&b1, m0 + 10 * sec(), 0, &ts);
+  let (c3, cl3) = on_lost(&c2, m0 + 5 * sec(), &ts);
+  if cl3 == "" {
+    return 526;
+  }
+  let (c4, co4) = on_measurement(&c3, 150 * ms(), 450 * ms(), utc_at(m0 + 11 * sec()), Some(100000), m0 + 11 * sec(), &ts);
+  if co4.trusted || process_state(&c4, m0 + 11 * sec(), 0) != 1 {
+    return 527;
+  }
+  // on_measurement が最初に後退を見つける場合（直前の read が 110 秒、測定が 105 秒）も同じ: ERROR のログが付き、供給しない。
+  let (d3, do3) = on_measurement(&c2, 150 * ms(), 450 * ms(), utc_at(m0 + 5 * sec()), Some(100000), m0 + 5 * sec(), &ts);
+  if do3.trusted || do3.log == "" || process_state(&d3, m0 + 5 * sec(), 0) != 1 {
+    return 528;
+  }
   // 状態を保存しない読み取りでは、後退を検出できない（これが read を使う理由）。
   match gated_supply(&b1, m0 + 5 * sec(), 0) {
     Supply.Available(iv) => {}
@@ -563,7 +578,7 @@ pub fn group6() -> Int
   let m0 = 100 * sec();
   let (b1, o1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), Some(100000), m0, &ts);
   // 取得の途絶え: ホールドオーバー。発振器 100 ppm なら 1 秒で 100 µs 増える。
-  let b2 = on_lost(&b1, m0 + sec());
+  let (b2, l2x) = on_lost(&b1, m0 + sec(), &ts);
   match gated_supply(&b2, m0 + 10 * sec(), 0) {
     Supply.Available(iv) => {
       if iv.bound_ns != 20 * ms() + 1000000 {
@@ -607,18 +622,26 @@ pub fn group6() -> Int
   // 発振器の誤差が速い（500 ppm）と、誤差上限が 500 ms を超えるほうが先に止まる: 20 ms + t × 500 ppm > 500 ms → t > 960 s だが、15 分が先。
   // 発振器 1000 ppm 相当の仮定（誤差が不明なら即時に未同期）は、osc を None にして確かめる。
   let (c1, p1) = on_measurement(&start(&boot_new()), 0, 20 * ms(), t0(), None, m0, &ts);
-  let c2 = on_lost(&c1, m0 + sec());
+  let (c2, l2c) = on_lost(&c1, m0 + sec(), &ts);
   if process_state(&c2, m0 + 2 * sec(), 0) != 1 {
     return 607;
   }
-  // 回復: 新しい有効な測定で、同期に戻る。
+  // 回復: ホールドオーバーの上限（15 分）を過ぎて未同期に落ちたあとは、有効な測定が 3 回連続するまで準備完了に戻らない（1・2 回目は未準備）。
   let (b3, o3) = on_measurement(&b2, 0, 20 * ms(), utc_at(m0 + 1000 * sec()), Some(100000), m0 + 1000 * sec(), &ts);
-  if process_state(&b3, m0 + 1000 * sec(), 0) != 2 {
+  if process_state(&b3, m0 + 1000 * sec(), 0) != 1 || level_of(&o3.log) != "ERROR" {
     return 608;
   }
+  let (b3b, o3b) = on_measurement(&b3, 0, 20 * ms(), utc_at(m0 + 1001 * sec()), Some(100000), m0 + 1001 * sec(), &ts);
+  if process_state(&b3b, m0 + 1001 * sec(), 0) != 1 {
+    return 613;
+  }
+  let (b3c, o3c) = on_measurement(&b3b, 0, 20 * ms(), utc_at(m0 + 1002 * sec()), Some(100000), m0 + 1002 * sec(), &ts);
+  if process_state(&b3c, m0 + 1002 * sec(), 0) != 2 || level_of(&o3c.log) != "INFO" {
+    return 614;
+  }
   // 誤差上限 500 ms を超える測定は ERROR で供給しない（時計は同期でも観測器が止める）。
-  let (b4, o4) = on_measurement(&b3, 0, 600 * ms(), utc_at(m0 + 1001 * sec()), Some(100000), m0 + 1001 * sec(), &ts);
-  if process_state(&b4, m0 + 1001 * sec(), 0) != 1 || o4.trusted {
+  let (b4, o4) = on_measurement(&b3c, 0, 600 * ms(), utc_at(m0 + 1003 * sec()), Some(100000), m0 + 1003 * sec(), &ts);
+  if process_state(&b4, m0 + 1003 * sec(), 0) != 1 || o4.trusted {
     return 609;
   }
   return 0;
@@ -694,7 +717,8 @@ pub fn group7() -> Int
   if usable(&before, 0, 4102444800, 0, 4102444800) != 0 {
     return 708;
   }
-  let lost = gated_supply(&on_lost(&b, m0 + sec()), m0 + 1000 * sec(), 0);
+  let (lb, ll) = on_lost(&b, m0 + sec(), &ts);
+  let lost = gated_supply(&lb, m0 + 1000 * sec(), 0);
   if usable(&lost, 0, 4102444800, 0, 4102444800) != 0 {
     return 709;
   }

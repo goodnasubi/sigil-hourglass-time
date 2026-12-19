@@ -1,5 +1,12 @@
 # sigil-hourglass-time
 
+> **English summary** — Time synchronization (NTP) that keeps every Sigil component on the same clock, providing the trustworthy time base for log correlation and certificate verification.
+>
+> Stages 1-5 implemented and verified, including authenticated retrieval/distribution (NTS / NTS-KE). External release approval is the owner's decision.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 全部品の時刻を揃える時刻同期（NTP）。ログの突き合わせや証明書の検証の土台になる、正しい時刻を自分たちで持つ。
 
 ## ドキュメント
